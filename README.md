@@ -594,6 +594,8 @@ numeric Retry-After of at most five seconds, for at most two retries. Each retry
 also has a small bounded jitter. Larger hints return the HTTP 429 error immediately
 with the requested delay, so a server hint cannot suspend the CLI for hours.
 Mutation requests and responses without a valid numeric hint are not retried.
+MCP catalog and resource reads follow the same limits. The provider-level `timeout`
+(seconds, default 30) and `verify_ssl` (default `true`) apply to REST and MCP requests.
 The configured timeout remains per HTTP attempt; it is not a total operation
 deadline across attempts and retry delays.
 
