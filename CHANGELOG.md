@@ -9,6 +9,7 @@
 - Expose Coolify MCP tool discovery/calls, resources, prompts, infrastructure health summaries, and paginated unhealthy-resource inventory.
 - Honor Coolify `Retry-After` responses with bounded retries for safe REST and MCP reads; do not retry mutations.
 - Add cloud-provider token renaming and private-key CRUD operations.
+- Read the Vultr operating-system catalog from Coolify's `/vultr/os` route.
 - Install the unpublished provider from its GitHub VCS repository until a stable Packagist release is available.
 - Reconcile existing service tags through Coolify's dedicated tag endpoint instead of sending tags in the service update payload.
 - Preserve Coolify's GitHub repository path on redeploy and keep deploy-key selection on application creation.
