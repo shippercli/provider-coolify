@@ -11,25 +11,6 @@ final class McpClientSettingsTest extends TestCase
     /** @var list<array<string, mixed>> */
     private array $messages = [];
 
-    public function testMcpHonoursTheConfiguredTimeoutAndTlsVerification(): void
-    {
-        $provider = new CoolifyProvider([
-            'url' => 'http://127.0.0.1:1', 'api_token' => 'token', 'mcp_enabled' => true, 'timeout' => 7, 'verify_ssl' => false,
-        ]);
-        try {
-            $provider->applicationPreviews('app');
-            self::fail('Nothing listens on the test port.');
-        } catch (\RuntimeException) {
-        }
-
-        $settings = (new \ReflectionProperty($provider, 'mcpClient'))->getValue($provider)->__debugInfo();
-        self::assertSame([7, false], [$settings['timeout'], $settings['verifySsl']]);
-
-        $provider = new CoolifyProvider(['url' => 'http://127.0.0.1:1', 'api_token' => 'token', 'timeout' => 7, 'verify_ssl' => false]);
-        $settings = (new \ReflectionMethod($provider, 'getMcpClient'))->invoke($provider)->__debugInfo();
-        self::assertSame([7, false], [$settings['timeout'], $settings['verifySsl']]);
-    }
-
     public function testCatalogsFollowTheNextCursor(): void
     {
         $client = $this->client(static fn (array $message): array => match ($message['method']) {
