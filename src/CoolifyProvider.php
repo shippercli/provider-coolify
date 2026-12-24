@@ -372,6 +372,9 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
                 $errors[] = 'Coolify SSL type must be letsencrypt, auto, wildcard, or custom. Wildcard and custom certificates must already be configured on the Coolify proxy.';
             }
         }
+        if ($hasEnabledWorkloads && $buildPack !== 'static' && ($applicationOptions['is_static'] ?? false) === true) {
+            $errors[] = 'Coolify static output (coolify.application.is_static) cannot run Shipper queue workers or daemons; use a separate Shipper project for them.';
+        }
         if ($hasEnabledWorkloads && \in_array($buildPack, ['static', 'dockercompose'], true)) {
             $errors[] = "Coolify build_pack '{$buildPack}' cannot run Shipper queue workers or daemons as separate applications; use a Nixpacks, Railpack, or Dockerfile application build with a runnable start command.";
         }
@@ -7729,10 +7732,11 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
                 }
             }
         }
-        if ($sourceType === 'git' && $buildPack !== 'static') {
+        if ($sourceType === 'git' && ! $this->supportsStaticNginxConfiguration($buildPack, $options)) {
+            $canBuildStatic = \in_array($buildPack, ['nixpacks', 'railpack'], true);
             foreach (['static_image', 'is_static', 'is_spa', 'publish_directory'] as $key) {
-                if (\array_key_exists($key, $options)) {
-                    $errors[] = "Coolify application setting '{$key}' requires the Git static build pack.";
+                if (\array_key_exists($key, $options) && ! ($canBuildStatic && $key === 'is_static')) {
+                    $errors[] = "Coolify application setting '{$key}' requires the Git static build pack, or Nixpacks/Railpack with is_static enabled.";
                 }
             }
         }

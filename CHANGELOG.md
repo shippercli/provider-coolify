@@ -4,6 +4,7 @@
 
 - Add standalone Shipper provider plugin for Coolify.
 - Add Git, Docker Image, and standalone Dockerfile application deployment.
+- Accept the documented `coolify.application.is_static` option, with `publish_directory`, `is_spa` and `static_image`, for Nixpacks and Railpack applications.
 - Add databases, Compose services, storage mounts, environment variables, scheduled tasks, worker applications, and daemon applications.
 - Add deployment status, logs, rollback, preview cleanup, and guarded Coolify server lifecycle operations.
 - Expose Coolify MCP tool discovery/calls, resources, prompts, infrastructure health summaries, and paginated unhealthy-resource inventory.

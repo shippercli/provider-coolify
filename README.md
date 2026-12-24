@@ -337,7 +337,7 @@ Coolify rollback only restores a retained application image/commit. It does not 
 
 See the [Coolify API reference](https://coolify.io/docs/api/overview) for API-token setup and self-hosted API access requirements.
 
-Shipper's project-level `nginx_config` is applied to Git-based Coolify Static applications and to Git-based Nixpacks or Railpack applications when `coolify.application.is_static: true`. Coolify serves those static outputs through Nginx. Other build packs and non-Git sources reject this setting rather than silently ignoring it.
+Shipper's project-level `nginx_config` is applied to Git-based Coolify Static applications and to Git-based Nixpacks or Railpack applications when `coolify.application.is_static: true`. Coolify serves those static outputs through Nginx. With Nixpacks or Railpack, `is_static: true` also allows `publish_directory` (the build output, for example `dist`), `is_spa`, and `static_image` under `coolify.application`. A static-output application cannot also run queue workers or daemons. Other build packs and non-Git sources reject this setting rather than silently ignoring it.
 
 ## Existing application ownership
 
