@@ -25,6 +25,9 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
     use CoolifyAdditionalResourceOperations;
     use CoolifySourceOperations;
 
+    /** PR preview site IDs start above every application site ID, which is at most 28 bits. */
+    private const PREVIEW_SITE_ID_BASE = 1 << 32;
+
     private const DEPLOYMENT_WAIT_SECONDS = 600;
 
     private const MARKER = 'shippercli-managed';
@@ -1866,17 +1869,20 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
                 $domains = \preg_split('/\s*,\s*/', $domains, -1, PREG_SPLIT_NO_EMPTY) ?: [];
             }
             if (\is_array($domains)) {
-                $id = $this->siteId($uuid);
                 foreach ($domains as $domain) {
-                    if (\is_string($domain) && $domain !== '') {
-                        $sites[] = ['site_id' => $id, 'domain' => $domain];
+                    $host = \is_string($domain) ? $this->siteHost($domain) : '';
+                    if ($host !== '') {
+                        // Shipper requires one unambiguous hostname per site ID.
+                        $sites[] = ['site_id' => $this->siteId($uuid), 'domain' => $host];
+                        break;
                     }
                 }
             }
         }
         foreach ($this->ownedPreviewPullRequestIds($client, $project, $profile) as $pullRequestId) {
-            foreach ($this->previewDomainsForPullRequest($profile, $pullRequestId) as $domain) {
-                $sites[] = ['site_id' => -$pullRequestId, 'domain' => $domain];
+            $site = $this->previewSite($profile, $pullRequestId, $this->previewDomainsForPullRequest($profile, $pullRequestId));
+            if ($site !== null) {
+                $sites[] = $site;
             }
         }
 
@@ -1902,12 +1908,9 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
                 }
                 $listedPullRequestIds[$pullRequestId] = true;
 
-                foreach (\preg_split('/\s*,\s*/', \trim($fqdn)) ?: [] as $domain) {
-                    $domain = \trim($domain);
-                    if ($domain !== '') {
-                        // Negative IDs are reserved for PR previews and route cleanup to the PR-specific delete path.
-                        $sites[] = ['site_id' => -$pullRequestId, 'domain' => $domain];
-                    }
+                $site = $this->previewSite($profile, $pullRequestId, \preg_split('/\s*,\s*/', \trim($fqdn)) ?: []);
+                if ($site !== null) {
+                    $sites[] = $site;
                 }
             }
         }
@@ -1916,12 +1919,45 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
             if (isset($listedPullRequestIds[$pullRequestId])) {
                 continue;
             }
-            foreach ($this->previewDomainsForPullRequest($profile, $pullRequestId) as $domain) {
-                $sites[] = ['site_id' => -$pullRequestId, 'domain' => $domain];
+            $site = $this->previewSite($profile, $pullRequestId, $this->previewDomainsForPullRequest($profile, $pullRequestId));
+            if ($site !== null) {
+                $sites[] = $site;
             }
         }
 
         return $sites;
+    }
+
+    /**
+     * Shipper's orphan cleanup accepts one bare hostname per positive site ID and
+     * matches it against the profile's domain template, so prefer that hostname.
+     *
+     * @param array<int, string> $domains
+     * @return array{site_id: int, domain: string}|null
+     */
+    private function previewSite(object $profile, int $pullRequestId, array $domains): ?array
+    {
+        $hosts = \array_values(\array_filter(\array_map($this->siteHost(...), $domains), static fn (string $host): bool => $host !== ''));
+        if ($hosts === [] || $pullRequestId < 1 || $pullRequestId >= self::PREVIEW_SITE_ID_BASE) {
+            return null;
+        }
+        $templateHost = $this->siteHost($this->previewDomainForPullRequest($profile, $pullRequestId));
+
+        return [
+            'site_id' => self::PREVIEW_SITE_ID_BASE + $pullRequestId,
+            'domain' => \in_array($templateHost, $hosts, true) ? $templateHost : $hosts[0],
+        ];
+    }
+
+    private function siteHost(string $domain): string
+    {
+        $domain = \trim($domain);
+        if ($domain === '') {
+            return '';
+        }
+        $host = \parse_url(\str_contains($domain, '://') ? $domain : 'https://'.$domain, PHP_URL_HOST);
+
+        return \is_string($host) ? \strtolower($host) : '';
     }
 
     /** @return array<int, int> */
@@ -2198,8 +2234,12 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
 
     public function deleteSiteWithDatabases(object $project, object $profile, int $siteId): bool
     {
+        // Negative pull request IDs were returned by earlier releases and stay accepted.
         if ($siteId < 0) {
             return $this->deletePreviewByPullRequest($project, $profile, -$siteId);
+        }
+        if ($siteId > self::PREVIEW_SITE_ID_BASE) {
+            return $this->deletePreviewByPullRequest($project, $profile, $siteId - self::PREVIEW_SITE_ID_BASE);
         }
 
         $this->lastError = '';
