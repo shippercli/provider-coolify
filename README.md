@@ -333,7 +333,7 @@ Network rules are rejected during validation because Coolify does not manage the
 
 Coolify's scheduled-task API runs commands in a running container and does not accept a user identity. Daemon and scheduled-task commands therefore use the container's configured runtime user; set `user: ""` explicitly because Shipper defaults it to `ploi`. Non-empty user values are rejected. Coolify server timezone controls scheduled execution.
 
-Coolify rollback only restores a retained application image/commit. It does not roll back database migrations, persistent data, or external services. Coolify issues and renews proxy certificates; the provider configures HTTPS rather than managing certificate objects.
+Coolify rollback only restores a retained application image/commit. It applies to the main application only, so Shipper refuses a rollback for a profile with `pull_request_id`. It does not roll back database migrations, persistent data, or external services. Coolify issues and renews proxy certificates; the provider configures HTTPS rather than managing certificate objects.
 
 See the [Coolify API reference](https://coolify.io/docs/api/overview) for API-token setup and self-hosted API access requirements.
 

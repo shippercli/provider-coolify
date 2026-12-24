@@ -1737,6 +1737,9 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
     {
         $this->lastError = '';
         try {
+            if ($this->pullRequestId($profile) !== '') {
+                throw new \RuntimeException('Coolify cannot roll back a pull request preview; its rollback endpoint only targets the main application. Redeploy the preview, or use a profile without pull_request_id.');
+            }
             $client = $this->getClient();
             $app = $this->findApplication($client, $project, $profile);
             if ($app === null) {
