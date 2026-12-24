@@ -6,6 +6,7 @@
 - Add Git, Docker Image, and standalone Dockerfile application deployment.
 - Add databases, Compose services, storage mounts, environment variables, scheduled tasks, worker applications, and daemon applications.
 - Add deployment status, logs, rollback, preview cleanup, and guarded Coolify server lifecycle operations.
+- Return positive site IDs with one bare hostname from preview inventory so Shipper's orphaned-site cleanup accepts Coolify previews instead of aborting. Negative pull request IDs are still accepted for deletion.
 - Expose Coolify MCP tool discovery/calls, resources, prompts, infrastructure health summaries, and paginated unhealthy-resource inventory.
 - Honor Coolify `Retry-After` responses with bounded retries for safe REST and MCP reads; do not retry mutations.
 - Add cloud-provider token renaming and private-key CRUD operations.

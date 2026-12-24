@@ -1411,7 +1411,7 @@ final class CoolifyProviderTest extends TestCase
         );
         $provider = new CoolifyProvider(['api_token' => 'api-token'], $client);
 
-        self::assertSame([['site_id' => -42, 'domain' => '42.preview.example.test']], $provider->listSites($project, $profile));
+        self::assertSame([['site_id' => 4294967338, 'domain' => '42.preview.example.test']], $provider->listSites($project, $profile));
         self::assertSame([
             ['GET', '/applications?tag='.rawurlencode($tag), null],
             ['GET', '/applications', null],

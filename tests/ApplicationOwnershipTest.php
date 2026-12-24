@@ -32,7 +32,7 @@ final class ApplicationOwnershipTest extends TestCase
             return [];
         });
         $provider = new CoolifyProvider([], $client);
-        self::assertSame([['site_id' => -42, 'domain' => '42.preview.example.com']], $provider->listSites($project, $profile));
+        self::assertSame([['site_id' => 4294967338, 'domain' => '42.preview.example.com']], $provider->listSites($project, $profile));
         self::assertTrue($provider->deleteSiteWithDatabases($project, $profile, -42));
         self::assertSame([['DELETE', '/databases/db-preview-42']], array_values(array_filter($calls, static fn (array $call): bool => $call[0] === 'DELETE')));
     }

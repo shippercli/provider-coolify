@@ -71,8 +71,8 @@ final class CoolifyPreviewInventoryIntegrationTest extends TestCase
         $provider = new CoolifyProvider(['mcp_enabled' => true], $api, $mcp);
 
         self::assertSame([[
-            'site_id' => -83,
-            'domain' => 'https://83.preview.example.test',
+            'site_id' => 4294967379,
+            'domain' => '83.preview.example.test',
         ]], $provider->listSites($project, $profile));
     }
 
@@ -200,8 +200,8 @@ final class CoolifyPreviewInventoryIntegrationTest extends TestCase
         $sites = $provider->listSites($project, $profile);
 
         self::assertSame([[
-            'site_id' => -43,
-            'domain' => 'https://pr-43.preview.example.test',
+            'site_id' => 4294967339,
+            'domain' => 'pr-43.preview.example.test',
         ]], $sites);
         self::assertTrue($provider->deleteSiteWithDatabases($project, $profile, $sites[0]['site_id']));
         self::assertContains(['DELETE', '/applications/app-uuid/previews/43'], $apiCalls);
@@ -260,8 +260,8 @@ final class CoolifyPreviewInventoryIntegrationTest extends TestCase
         $sites = $provider->listSites($project, $profile);
 
         self::assertSame([[
-            'site_id' => -43,
-            'domain' => 'https://pr-43.preview.example.test',
+            'site_id' => 4294967339,
+            'domain' => 'pr-43.preview.example.test',
         ]], $sites);
         self::assertTrue($provider->deleteSiteWithDatabases($project, $profile, $sites[0]['site_id']));
         self::assertNotContains(['DELETE', '/applications/app-uuid/previews/43'], $apiCalls);
