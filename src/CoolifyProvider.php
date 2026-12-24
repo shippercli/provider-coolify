@@ -30,6 +30,11 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
     private const MARKER = 'shippercli-managed';
     private const ENVIRONMENT_MARKER = 'Managed by ShipperCLI';
 
+    private const DEPLOYMENT_COMMAND_FIELDS = [
+        'post_deployment_command', 'post_deployment_command_container',
+        'pre_deployment_command', 'pre_deployment_command_container',
+    ];
+
     /** @var array<string, mixed> */
     private readonly array $config;
 
@@ -4780,6 +4785,13 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
                 $payload['docker_compose_domains'],
                 $payload['force_domain_override'],
             );
+            // Migrations and maintenance commands belong to the primary application only.
+            foreach (self::DEPLOYMENT_COMMAND_FIELDS as $field) {
+                unset($payload[$field]);
+                if (! \str_ends_with($field, '_container') && \is_string($app[$field] ?? null) && $app[$field] !== '') {
+                    $payload[$field] = '';
+                }
+            }
         }
         $githubAppUuid = $this->profileOption($profile, 'github_app_uuid', $this->stringConfig('github_app_uuid'));
 
