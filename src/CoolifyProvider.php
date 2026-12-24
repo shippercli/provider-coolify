@@ -2868,11 +2868,14 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
         $catalogs = [
             'hetzner' => ['locations', 'server-types', 'images', 'ssh-keys', 'firewalls', 'networks'],
             'digitalocean' => ['regions', 'sizes', 'images', 'ssh-keys'],
-            'vultr' => ['regions', 'plans', 'operating-systems', 'ssh-keys'],
+            'vultr' => ['regions', 'plans', 'os', 'operating-systems', 'ssh-keys'],
         ];
         $provider = \strtolower($provider);
         if (! \in_array($catalog, $catalogs[$provider] ?? [], true)) {
             throw new \InvalidArgumentException("Unsupported Coolify cloud catalog '{$provider}/{$catalog}'.");
+        }
+        if ($catalog === 'operating-systems') {
+            $catalog = 'os';
         }
         $query = '';
         if ($cloudProviderTokenUuid !== null) {
