@@ -11,4 +11,5 @@
 - Add cloud-provider token renaming and private-key CRUD operations.
 - Install the unpublished provider from its GitHub VCS repository until a stable Packagist release is available.
 - Reconcile existing service tags through Coolify's dedicated tag endpoint instead of sending tags in the service update payload.
+- Run configured `pre_deployment_command` and `post_deployment_command` only on the primary application, not on every queue and daemon worker, and clear them from existing workers.
 - Preserve Coolify's GitHub repository path on redeploy and keep deploy-key selection on application creation.

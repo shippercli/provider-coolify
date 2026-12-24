@@ -138,7 +138,7 @@ Use `coolify.application` for Coolify's documented application settings, includi
 
 Set `coolify.application.is_preserve_repository_enabled: true` when updating an existing application without replacing its current repository. Coolify then retains the existing repository and ignores any replacement repository supplied in that update.
 
-Runtime-focused `coolify.application` settings are also applied to Shipper-managed queue and daemon worker applications: health checks, resource limits, Docker labels/options, restart and stop handling, retained images, log drain, GPU, and predefined-network settings. Build-, source-, preview-, and domain-specific settings remain scoped to the primary application. Coolify's `max_restart_count` is a container restart ceiling and does not implement Shipper daemon `restart_delay`.
+Runtime-focused `coolify.application` settings are also applied to Shipper-managed queue and daemon worker applications: health checks, resource limits, Docker labels/options, restart and stop handling, retained images, log drain, GPU, and predefined-network settings. Preview, domain, and deployment-command settings (`pre_deployment_command`, `post_deployment_command`) remain scoped to the primary application; source and build settings are reused so workers build the same code. Coolify's `max_restart_count` is a container restart ceiling and does not implement Shipper daemon `restart_delay`.
 
 Set `secret_environment_variables` to a list of environment-variable names whose values should be marked “shown once” in Coolify. The same list applies to the application, worker applications, and Compose stack. Values are still sent to Coolify over the authenticated API; this controls subsequent display/API redaction.
 
