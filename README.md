@@ -72,6 +72,8 @@ The provider creates database credentials and attempts to derive connection valu
 
 ## Coolify-specific options
 
+Provider-level connection settings are `url`, `api_token`, `timeout` (seconds for each HTTP attempt, default 30), and `verify_ssl` (default `true`). Provider-level `auto_deploy` (default `true`) controls Coolify's deploy-on-push for the primary Git application; `coolify.application.is_auto_deploy_enabled` overrides it. Workers never deploy on push.
+
 Set `coolify.force_deploy: true` (or provider-level `force_deploy: true`) to force Coolify to rebuild the primary application, changed managed worker applications, and configured Compose service without using its build cache. This is separate from Shipper's CLI `--force`, which only skips the interactive confirmation prompt. The default is `false`.
 
 For regular (non-preview) primary application applies, `coolify.application.instant_deploy: true` is passed to Coolify's application start endpoint to skip its deployment queue. PR previews use Coolify's preview deployment endpoint instead.
@@ -331,7 +333,7 @@ Coolify resource ownership is tracked with shippercli-managed plus a determinist
 
 Network rules are rejected during validation because Coolify does not manage the host/provider firewall through its API. Host-only permanent redirects between a hostname and its `www` form map to Coolify's native www/non-www direction setting. Absolute-path 301/302 redirects are translated to Traefik redirect-regex labels on application resources and require the server to use Traefik; Compose applications and custom Service components must define their redirects in Compose. Arbitrary URL redirects, unsupported status codes, and conflicting www/non-www directions are rejected rather than silently changed. Custom proxy middleware remains a Coolify-specific configuration concern.
 
-Coolify's scheduled-task API runs commands in a running container and does not accept a user identity. Daemon and scheduled-task commands therefore use the container's configured runtime user; set `user: ""` explicitly because Shipper defaults it to `ploi`. Non-empty user values are rejected. Coolify server timezone controls scheduled execution.
+Coolify's scheduled-task API runs commands in a running container and does not accept a user identity. Scheduled tasks therefore use the container's configured runtime user, and validation rejects a cron task whose `user` is not empty; set `user: ""` explicitly because Shipper defaults it to `ploi`. A daemon's `user` is passed to Docker as `--user`, so it must exist in the image; set `user: ""` to use the image's runtime user. Coolify server timezone controls scheduled execution.
 
 Coolify rollback only restores a retained application image/commit. It does not roll back database migrations, persistent data, or external services. Coolify issues and renews proxy certificates; the provider configures HTTPS rather than managing certificate objects.
 
