@@ -8,6 +8,8 @@ final class CoolifyMcpClient
 {
     private const PROTOCOL_VERSION = '2025-11-25';
 
+    private const MAX_RETRY_AFTER_SECONDS = 5;
+
     /** @var (\Closure(array<string, mixed>, array<string, string>): array<string, mixed>)|null */
     private readonly ?\Closure $transport;
 
@@ -50,13 +52,8 @@ final class CoolifyMcpClient
         if ($this->toolsCache !== null) {
             return $this->toolsCache;
         }
-        $this->initialize();
-        $result = $this->rpc('tools/list', [])['result']['tools'] ?? null;
-        if (! \is_array($result) || ! \array_is_list($result)) {
-            throw new \RuntimeException('Coolify MCP returned an invalid tools catalog.');
-        }
 
-        return $this->toolsCache = \array_values(\array_filter($result, 'is_array'));
+        return $this->toolsCache = $this->catalog('tools');
     }
 
     /** @param array<string, mixed> $arguments @return array<string, mixed> */
@@ -84,13 +81,7 @@ final class CoolifyMcpClient
     /** @return array<int, array<string, mixed>> */
     public function resources(): array
     {
-        $this->initialize();
-        $result = $this->rpc('resources/list', [])['result']['resources'] ?? null;
-        if (! \is_array($result) || ! \array_is_list($result)) {
-            throw new \RuntimeException('Coolify MCP returned an invalid resources catalog.');
-        }
-
-        return \array_values(\array_filter($result, 'is_array'));
+        return $this->catalog('resources');
     }
 
     /** @return array<string, mixed> */
@@ -111,13 +102,7 @@ final class CoolifyMcpClient
     /** @return array<int, array<string, mixed>> */
     public function prompts(): array
     {
-        $this->initialize();
-        $result = $this->rpc('prompts/list', [])['result']['prompts'] ?? null;
-        if (! \is_array($result) || ! \array_is_list($result)) {
-            throw new \RuntimeException('Coolify MCP returned an invalid prompts catalog.');
-        }
-
-        return \array_values(\array_filter($result, 'is_array'));
+        return $this->catalog('prompts');
     }
 
     /** @param array<string, string> $arguments @return array<string, mixed> */
@@ -185,16 +170,7 @@ final class CoolifyMcpClient
             throw new \InvalidArgumentException('Coolify application UUID is required to list previews.');
         }
 
-        $this->initialize();
-        $tools = $this->rpc('tools/list', []);
-        $toolFound = false;
-        foreach (($tools['result']['tools'] ?? []) as $tool) {
-            if (\is_array($tool) && ($tool['name'] ?? null) === 'list_application_previews') {
-                $toolFound = true;
-                break;
-            }
-        }
-        if (! $toolFound) {
+        if (! \in_array('list_application_previews', \array_column($this->tools(), 'name'), true)) {
             throw new \RuntimeException('Coolify MCP does not expose list_application_previews.');
         }
 
@@ -237,6 +213,36 @@ final class CoolifyMcpClient
         }
 
         throw new \RuntimeException('Coolify MCP preview inventory exceeded the pagination safety limit.');
+    }
+
+    /**
+     * Read every page of a tools, resources or prompts catalog.
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    private function catalog(string $type): array
+    {
+        $this->initialize();
+        $entries = [];
+        $cursors = [];
+        $params = [];
+        do {
+            $result = $this->rpc($type.'/list', $params)['result'] ?? null;
+            $page = \is_array($result) ? ($result[$type] ?? null) : null;
+            if (! \is_array($page) || ! \array_is_list($page)) {
+                throw new \RuntimeException("Coolify MCP returned an invalid {$type} catalog.");
+            }
+            $entries = [...$entries, ...\array_filter($page, 'is_array')];
+            $cursor = $result['nextCursor'] ?? null;
+            if (! \is_string($cursor)) {
+                return \array_values($entries);
+            }
+            if (isset($cursors[$cursor])) {
+                throw new \RuntimeException("Coolify MCP {$type} pagination repeated a page.");
+            }
+            $cursors[$cursor] = true;
+            $params = ['cursor' => $cursor];
+        } while (true);
     }
 
     private function initialize(): void
@@ -323,7 +329,8 @@ final class CoolifyMcpClient
             }
             $retryAfterValue = $responseHeaders['retry-after'] ?? null;
             $retryAfter = \is_string($retryAfterValue) ? \filter_var(\trim($retryAfterValue), FILTER_VALIDATE_INT) : false;
-            if ($status === 429 && $safeToRetry && $retryAfter !== false && $retryAfter !== null && $attempt < 2) {
+            if ($status === 429 && $safeToRetry && $retryAfter !== false && $retryAfter >= 0
+                && $retryAfter <= self::MAX_RETRY_AFTER_SECONDS && $attempt < 2) {
                 \sleep($retryAfter);
                 \usleep(\random_int(0, 250_000));
                 continue;

@@ -4492,9 +4492,16 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
     private function getMcpClient(): CoolifyMcpClient
     {
         if ($this->mcpClient === null) {
+            $url = $this->stringConfig('url');
+            $token = $this->stringConfig('api_token', $this->stringConfig('token'));
+            if ($url === '' || $token === '') {
+                throw new \RuntimeException('Coolify MCP requires the Coolify URL and API token.');
+            }
             $this->mcpClient = new CoolifyMcpClient(
-                $this->stringConfig('url'),
-                $this->stringConfig('api_token', $this->stringConfig('token')),
+                $url,
+                $token,
+                $this->integerConfig('timeout', 30),
+                $this->booleanConfig('verify_ssl', true),
             );
         }
 
