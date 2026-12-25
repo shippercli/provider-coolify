@@ -68,7 +68,7 @@ class NonSqlEnvironmentTest(unittest.TestCase):
                     if engine in ['mongodb', 'clickhouse']: expected['SHIPPER_DB_MAIN_PR_42_USERNAME'] = 'preview-user'
                     self.assertEqual({row['key']: row['value'] for row in rows}, expected)
                     self.assertEqual(len(rows), len(expected))
-                    self.assertTrue(all(row['is_preview'] is True for row in rows))
+                    self.assertTrue(all(row['is_preview'] is False for row in rows))
                 self.assertTrue(all(b'production-secret' not in body for _, _, _, body in calls))
                 url_calls = [call for call in calls if call[1] == '/api/v1/applications/mongodb-url/envs']
                 self.assertEqual(sum(method == 'GET' for method, _, _, _ in url_calls), 1)

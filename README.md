@@ -74,7 +74,7 @@ The provider creates database credentials and attempts to derive connection valu
 
 Set `coolify.force_deploy: true` (or provider-level `force_deploy: true`) to force Coolify to rebuild the primary application, changed managed worker applications, and configured Compose service without using its build cache. This is separate from Shipper's CLI `--force`, which only skips the interactive confirmation prompt. The default is `false`.
 
-For regular (non-preview) primary application applies, `coolify.application.instant_deploy: true` is passed to Coolify's application start endpoint to skip its deployment queue. PR previews use Coolify's preview deployment endpoint instead.
+For primary application applies, `coolify.application.instant_deploy: true` is passed to Coolify's application start endpoint to skip its deployment queue.
 
 Set `coolify.database_environment_variables` to synchronize variables to individual managed database resources, keyed by the Shipper database declaration name. This is separate from project/profile environment variables, which are synchronized to the application and Compose service. Only variables marked as Shipper-managed are pruned when removed from configuration; other Coolify variables are preserved. Values are interpolated using Shipper's project/profile placeholders, and keys listed in `secret_environment_variables` are marked shown-once in Coolify.
 
@@ -173,9 +173,25 @@ projects:
         user: ""
 ~~~
 
-For PR previews, set `pull_request_id` on the profile and provide isolated values under `coolify.preview_environment_variables`. These values are sent with Coolify's preview scope; production project/profile environment values are never copied into an explicit PR-preview apply. Normal applies configure both production values and this separate preview scope for Coolify webhook-created previews. Add preview-only secrets to `secret_environment_variables` as usual. Shipper-managed databases are created with PR-specific names/tags and are removed when Shipper receives `destroy` for that PR. Coolify automatically removes previews on PR close/merge but does not notify Shipper; when `mcp_enabled` is true, Shipper's orphan cleanup recovers PR IDs from remaining owned worker/database tags and removes those leftovers even after the preview record is gone. Destroy is idempotent if Coolify has already removed the preview. Cron tasks are rejected for explicit PR previews because Coolify does not document preview-scoped scheduled-task lifecycle. Persistent/file storage mounts default to Coolify's PR-specific suffix whenever preview deployments are enabled, isolating preview data from production.
+### Pull request previews
 
-Set `coolify.preview_domains` to replace the domain(s) for an individual PR preview during `apply`. Use `domains` for regular applications or `docker_compose_domains` for Docker Compose applications; both follow Coolify's preview-domain API shape. `force_domain_override: true` explicitly permits conflicting routes. This option requires `pull_request_id` and an existing preview. For Git applications, let Coolify's configured PR webhook create the preview first; an absent preview returns a clear apply error. The API applies these settings after Shipper queues the preview deployment:
+Each pull request gets its own Coolify application, databases, queue/daemon workers, scheduled tasks, volumes and Compose service, named and tagged with `-pr-<number>`. A preview never changes the application of the profile it is based on, and `status`, `logs`, `rollback` and `destroy` act on that preview only.
+
+A profile named `preview` uses the pull request number from the `GITHUB_PR_NUMBER` environment variable, so the common configuration needs nothing else:
+
+~~~yaml
+      preview:
+        branch: "${GITHUB_HEAD_REF}"
+        domain: "pr-${GITHUB_PR_NUMBER}.preview.example.com"
+~~~
+
+It receives its project and profile environment, plus any `coolify.preview_environment_variables`. Without `GITHUB_PR_NUMBER`, the profile deploys as an ordinary single environment.
+
+To use another profile as the template, set `coolify.pull_request_id`. Such a preview receives **only** `coolify.preview_environment_variables` and its own database connection; the profile's environment values, which may be production secrets, are not copied.
+
+The preview is built from the profile's `branch`. When `GITHUB_HEAD_REF` is set and differs, apply stops before changing anything. The branch must exist in the configured repository, so pull requests from forks are not supported. For Docker Image applications, set `docker_tag` to the image built for the pull request.
+
+Set `coolify.preview_domains` to replace the profile's domains. Use `domains` for regular applications or `docker_compose_domains` for Docker Compose applications. `force_domain_override: true` explicitly permits conflicting routes:
 
 ~~~yaml
         coolify:
@@ -185,11 +201,15 @@ Set `coolify.preview_domains` to replace the domain(s) for an individual PR prev
             force_domain_override: false
 ~~~
 
+`shipper cleanup-orphaned` finds previews by their ownership tags and derives each hostname from the profile `domain`, which must contain `${GITHUB_PR_NUMBER}`.
+
+**Upgrading:** earlier versions deployed previews through the profile's own application. `destroy` and orphan cleanup still remove those native Coolify previews. If you used a `preview` profile without `pull_request_id`, its single shared application is no longer updated once `GITHUB_PR_NUMBER` is set; remove it with `shipper destroy <project> --profile=preview` while that variable is unset, which also removes every preview of the profile.
+
+Coolify's own webhook previews remain available: set `coolify.application.is_preview_deployments_enabled: true` on the main profile. Normal applies configure `preview_environment_variables` as Coolify's preview scope for them.
+
 Set provider-level `show_log_timestamps: true` to include Coolify timestamps in application, worker, database, service-component, and preview logs. A profile-level `coolify.show_log_timestamps` overrides the provider setting; the default is `false`.
 
-When a profile has `pull_request_id`, Shipper's `logs` operation reads that preview's runtime logs rather than production application logs. Coolify requires an API token with `read:sensitive` or `root` ability for preview logs.
-
-To read logs for a container in a separately managed Coolify Compose service, set `coolify.sub_service_name` on the selected profile. It must match the Compose service name. Shipper resolves the service UUID from its ownership tag and managed name instead of accepting an arbitrary resource UUID. Without this option, Shipper reads the managed application (or its PR preview) logs as usual.
+To read logs for a container in a separately managed Coolify Compose service, set `coolify.sub_service_name` on the selected profile. It must match the Compose service name. Shipper resolves the service UUID from its ownership tag and managed name instead of accepting an arbitrary resource UUID. Without this option, Shipper reads the managed application logs as usual.
 
 To read logs for a separately managed Shipper database, set `coolify.database_log_name` to the database declaration name. The provider resolves the UUID only among Shipper-owned databases in the current production or PR-preview scope. It cannot be combined with `sub_service_name`.
 
@@ -315,7 +335,7 @@ For Compose services, service mounts must identify the Compose component whose a
 
 Coolify-owned Compose mounts can be preview-suffixed but cannot otherwise be edited through the API. Service storage backups support persistent mounts and directory file mounts only; host file mounts are not backup targets. Applications and services both require the mount to exist before a backup schedule can be applied; declared application mounts are created or updated before the schedule is reconciled. Coolify's storage archive API does not provide a restore operation, so test restoration separately before relying on these backups.
 
-Coolify resource ownership is tracked with shippercli-managed plus a deterministic project/profile tag. Apply reuses only tagged resources. Destroy deletes only resources that still carry both ownership tags; project and environment containers are left intact. Destroying a production profile also removes its tagged PR-specific queue/daemon worker applications and databases, while leaving Coolify's own preview deployment records to Coolify's lifecycle.
+Coolify resource ownership is tracked with shippercli-managed plus a deterministic project/profile tag. Apply reuses only tagged resources. Apply also deletes owned queue/daemon worker applications once they are removed from (or renamed in) the configuration. Databases removed or renamed in the configuration are kept, with their data, unless `providers.coolify.reconcile_databases: true` is set. A Compose or catalog service that is no longer declared is kept too, and keeps running, unless `providers.coolify.reconcile_services: true` is set. `plan` lists by name what is deleted and what is kept, so review it before removing or renaming a declaration. Destroy deletes only resources that still carry both ownership tags, including declared databases and services with their data, and follows the same two settings for undeclared ones; project and environment containers are left intact. Destroying a profile without a pull request number also removes all of its pull request previews with all their databases and services, while leaving Coolify's own preview deployment records to Coolify's lifecycle.
 
 ## Coverage
 
@@ -326,7 +346,7 @@ Coolify resource ownership is tracked with shippercli-managed plus a determinist
 - Application and Compose-stack environment variables, plus persistent/file mounts.
 - Queue workers and daemons as independent Coolify applications; each configured process gets its own app resource.
 - Coolify scheduled tasks, manual application/service task execution and execution history, application/service start-stop-restart operations, deployment cancellation by UUID, status and logs, and retained-image rollback.
-- Targeted pull-request preview cleanup and per-preview domain updates. Coolify exposes active preview inventory through MCP's `list_application_previews` tool. Set `providers.coolify.mcp_enabled: true` and enable MCP for the Coolify instance and team to enumerate active PR previews; the same Coolify bearer token needs read access. Without MCP, Shipper can recover PR IDs only from its tagged workers/databases and derive domains only when the profile domain contains `${GITHUB_PR_NUMBER}`; app-only previews still require MCP. The provider also exposes Coolify's MCP tool catalog/calls, resources, prompts, infrastructure overview, and paginated unhealthy-resource inventory.
+- Separate applications for pull-request previews, with targeted cleanup. Coolify exposes active preview inventory through MCP's `list_application_previews` tool. Set `providers.coolify.mcp_enabled: true` and enable MCP for the Coolify instance and team to enumerate active PR previews; the same Coolify bearer token needs read access. Without MCP, Shipper recovers PR IDs from its tagged preview resources and derives domains only when the profile domain contains `${GITHUB_PR_NUMBER}`; Coolify's own webhook previews still require MCP. Orphan cleanup receives one bare hostname per preview; when a preview has several domains, the one matching the profile `domain` template is used, so that template must contain `${GITHUB_PR_NUMBER}` and match one of the preview's domains. The provider also exposes Coolify's MCP tool catalog/calls, resources, prompts, infrastructure overview, and paginated unhealthy-resource inventory.
 - Coolify server lookup, ownership-guarded removal, existing SSH host registration, and billable Hetzner, DigitalOcean, and Vultr provisioning when the corresponding cloud token and SSH key are configured in Coolify.
 
 Network rules are rejected during validation because Coolify does not manage the host/provider firewall through its API. Host-only permanent redirects between a hostname and its `www` form map to Coolify's native www/non-www direction setting. Absolute-path 301/302 redirects are translated to Traefik redirect-regex labels on application resources and require the server to use Traefik; Compose applications and custom Service components must define their redirects in Compose. Arbitrary URL redirects, unsupported status codes, and conflicting www/non-www directions are rejected rather than silently changed. Custom proxy middleware remains a Coolify-specific configuration concern.
@@ -402,8 +422,8 @@ values. Explicit primary values also complete missing primary namespaced fields.
 An additional database never borrows the primary password. Missing fields fail
 with variable names only, without displaying credentials.
 
-Preview checks use `preview_environment_variables`, never production environment
-values. Existing resources with hidden user/database/password fields need explicit
+With `pull_request_id`, preview checks use `preview_environment_variables`, never
+production environment values. Existing resources with hidden user/database/password fields need explicit
 values; creation defaults are not evidence of an existing connection. Earlier
 application reconciliation or database provisioning may already have occurred when
 this check fails. It prevents partial connection delivery, not all earlier changes,
@@ -444,8 +464,8 @@ UUIDs, names and tags before deletion. It rejects duplicate UUIDs, duplicate nam
 within a managed scope, unreadable tags and conflicting Shipper scope claims.
 Production applications/workers and eligible preview workers are collected into
 a unique target set, so an application is not deleted twice through overlapping
-scope queries. Preview applications themselves remain excluded from profile
-preview-worker cleanup. Preview IDs must fit a positive integer.
+scope queries. The profile's separate preview applications and their services are
+included. Preview IDs must fit a positive integer.
 
 Database and selected service inventories are read before these application
 deletions; unavailable services or invalid selected service identities stop the
@@ -455,10 +475,10 @@ inventory/response identities before selecting a resource. Automatic service inv
 mutation-response validation and live behavior remain under review.
 
 Preview cleanup now validates its parent identity and the complete returned worker
-inventory before deleting the preview endpoint. An explicit parent UUID must match
-the returned identity. Standalone deletion is limited to exact-scope queue and
-daemon worker prefixes; preview applications, other application types sharing the
-prefix, and foreign tags are preserved. Unavailable or ambiguous worker data stops
+inventory before deleting anything. An explicit parent UUID must match
+the returned identity. Deletion is limited to the exact-scope preview application
+and its queue and daemon worker prefixes; other applications sharing the prefix
+and foreign tags are preserved. Unavailable or ambiguous worker data stops
 cleanup before any preview/worker/database deletion. Shared tagged-application
 queries now use the application inventory validator, including identity, tag and
 managed-name ambiguity checks. These checks do not prevent concurrent changes
@@ -481,8 +501,8 @@ service UUID/name/tag metadata before choosing a resource. Conflicting Shipper
 scope claims, duplicate identities/names and multiple services claiming the same
 scope require explicit ownership review. A global service lookup that disagrees
 with an empty scoped lookup stops creation rather than creating another service.
-Normal profile plans also preflight services using read-only requests; explicit
-PR preview plans leave shared services unchanged.
+Plans also preflight services using read-only requests. A pull request preview uses
+its own service and leaves the profile's service unchanged.
 
 This is a compatibility change for profiles with multiple services carrying the
 same ownership tag: they are no longer chosen or deleted by inference. Review
@@ -660,9 +680,9 @@ is not transactional. MongoDB connection formats are described at
 https://www.mongodb.com/docs/manual/reference/connection-string/.
 
 Non-SQL preview delivery is covered separately: production project/profile
-variables cannot fill missing preview secrets, and the PR-specific namespaced
-variables are written only with `is_preview: true`. Explicit production values
-are not copied into preview requests. The HTTP fixture covers all five engines;
+variables cannot fill missing preview secrets when `pull_request_id` is set, and the
+PR-specific namespaced variables are written only to the separate preview
+application. Explicit production values are not copied into preview requests. The HTTP fixture covers all five engines;
 a negative control enabling production fallback fails the fixture. This verifies
 request scope using synthetic data, not isolation inside a live database server.
 
