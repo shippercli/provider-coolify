@@ -72,7 +72,7 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
             'background_workloads' => ['state' => 'partial', 'limitations' => ['Queue workers and daemons run as separate Coolify applications; process counts are represented as separate app resources. Daemon users map to Coolify custom Docker --user options. Coolify scheduled-task APIs expose no task user field.']],
             'observability' => ['state' => 'supported'],
             'rollback' => ['state' => 'partial', 'limitations' => ['Rollback selects a retained application image/commit. It does not revert database migrations, persistent storage, or external services.']],
-            'previews' => ['state' => 'partial', 'limitations' => ['Set mcp_enabled=true and enable Coolify MCP for the instance and team to enumerate active app-only previews through list_application_previews. Without MCP, Shipper recovers PR IDs from tagged Shipper-owned workers/databases and derives domains from coolify.preview_domains (including Compose domains) or a profile domain containing ${GITHUB_PR_NUMBER}; app-only previews without tagged resources cannot be enumerated.', 'Initial Git-based previews must be created by Coolify\'s configured PR webhook; Docker Image previews can be created or updated through deploy when docker_tag is supplied. PR previews require separately configured preview_environment_variables. Coolify automatically deletes previews when PRs close or merge; Shipper cleanup and profile destroy remove tagged workers/databases left behind.', 'Scheduled tasks are rejected for explicit PR previews because Coolify does not document preview-scoped scheduled-task lifecycle.']],
+            'previews' => ['state' => 'supported', 'limitations' => ['Each pull request gets a separate application built from the profile branch, which must exist in the configured repository; branches of forks do not.']],
             'server_lifecycle' => ['state' => 'partial', 'limitations' => ['Coolify can provision Hetzner, DigitalOcean, and Vultr servers and register existing SSH hosts. Other cloud providers and generic infrastructure are not provisioned by this plugin.', 'TTL cleanup requires Shipper scheduler execution and provider-reported creation timestamps. Shipper-provisioned cloud servers can be removed with Coolify delete_from_provider when a matching Coolify cloud-provider token is configured; existing resolved cloud servers remain record-only.', 'Server deletion is refused while Coolify reports resources on the server.']],
         ];
     }
@@ -209,15 +209,8 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
             && ($this->sourceType($profile) !== 'git' || ! $this->supportsStaticNginxConfiguration($buildPack, $applicationOptions))) {
             $errors[] = 'Coolify custom_nginx_configuration requires a Git-based Static application or a Git-based Nixpacks/Railpack application with coolify.application.is_static enabled.';
         }
-        if ($this->sourceType($profile) === 'docker_image' && $this->pullRequestId($profile) !== ''
-            && $this->profileOption($profile, 'docker_tag', $this->stringConfig('docker_tag')) === '') {
-            $errors[] = 'Coolify Docker Image PR previews require docker_tag, the image tag built for that pull request.';
-        }
         if ($this->sourceType($profile) === 'dockerfile' && $this->dockerfileContent($profile) === '') {
             $errors[] = 'Standalone Coolify Dockerfile deployments require dockerfile content.';
-        }
-        if ($this->sourceType($profile) === 'dockerfile' && $this->pullRequestId($profile) !== '') {
-            $errors[] = 'Standalone Coolify Dockerfile applications cannot create pull request previews; use a Git application or a Docker Image preview with docker_tag.';
         }
         if (! \in_array($this->sourceType($profile), ['git', 'docker_image', 'dockerfile'], true)) {
             $errors[] = 'Coolify source_type must be git, docker_image, or dockerfile.';
@@ -236,7 +229,7 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
         $rawPullRequestId = $this->pullRequestIdValue($profile);
         $pullRequestId = $this->pullRequestId($profile);
         if ($rawPullRequestId !== null && ($pullRequestId === '' || ! \ctype_digit($pullRequestId) || (int) $pullRequestId < 1)) {
-            $errors[] = 'Coolify pull_request_id must be a positive integer.';
+            $errors[] = 'Coolify pull_request_id (or GITHUB_PR_NUMBER for a profile named preview) must be a positive integer.';
         }
         $additionalDestinations = $profileOptions['additional_destination_uuids'] ?? $this->config['additional_destination_uuids'] ?? [];
         if (! \is_array($additionalDestinations) || ! \array_is_list($additionalDestinations)
@@ -245,9 +238,6 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
         } elseif ($additionalDestinations !== []) {
             if (\count(\array_unique($additionalDestinations)) !== \count($additionalDestinations)) {
                 $errors[] = 'Coolify additional_destination_uuids must not contain duplicates.';
-            }
-            if ($pullRequestId !== '') {
-                $errors[] = 'Coolify pull request previews are not deployed to additional destinations.';
             }
             $compose = $profileOptions['docker_compose'] ?? $this->config['docker_compose'] ?? null;
             if ($buildPack === 'dockercompose' || (\is_string($compose) && \trim($compose) !== '')) {
@@ -313,16 +303,6 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
                 }
                 if ($pullRequestId === '') {
                     $errors[] = 'Coolify preview_domains requires a positive pull_request_id.';
-                }
-            }
-        }
-        if ($pullRequestId !== '') {
-            if (isset($profileOptions['sub_service_name']) || isset($this->config['sub_service_name'])) {
-                $errors[] = 'Coolify PR preview logs cannot target sub_service_name because the separately managed Compose service remains shared with production.';
-            }
-            foreach (\method_exists($project, 'cron') ? $project->cron() : [] as $taskName => $task) {
-                if (! \method_exists($task, 'enabled') || $task->enabled()) {
-                    $errors[] = "Coolify PR preview cannot safely configure scheduled task '{$taskName}' because Coolify does not document preview-scoped scheduled tasks.";
                 }
             }
         }
@@ -727,7 +707,7 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
 
     public function plan(object $project, object $profile): array
     {
-        $name = $this->resourceName($project, $profile);
+        $name = $this->scopedResourceName($project, $profile);
         $blocked = null;
         try {
             $this->assertUniqueDatabaseNames($project, $profile);
@@ -752,7 +732,7 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
         $databases = [];
         $services = [];
         $deletions = [];
-        $scope = $this->workerResourceTag($project, $profile);
+        $scope = $this->scopedResourceTag($project, $profile);
         if ($blocked === null) {
             try {
                 $databases = $this->databaseInventoryWithTags($this->getClient(), $scope);
@@ -760,9 +740,9 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
                 $blocked = 'Unable to verify Coolify database inventory and ownership. Review API access and resource tags before deployment.';
             }
         }
-        if ($blocked === null && $this->pullRequestId($profile) === '') {
+        if ($blocked === null) {
             try {
-                $services = $this->ownedServices($this->getClient(), $this->resourceTag($project, $profile));
+                $services = $this->ownedServices($this->getClient(), $scope);
             } catch (\Throwable) {
                 $blocked = 'Unable to verify Coolify service inventory and ownership. Review API access and scope tags before deployment.';
             }
@@ -833,11 +813,7 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
         $profileOptions = $this->profileOptions($profile);
         $compose = $profileOptions['docker_compose'] ?? $this->config['docker_compose'] ?? null;
         if (\is_string($compose) && \trim($compose) !== '') {
-            if ($this->pullRequestId($profile) === '') {
-                $actions[] = 'Create or update the owned Coolify Compose stack';
-            } else {
-                $actions[] = 'Leave the shared Coolify Compose service unchanged for this pull request preview';
-            }
+            $actions[] = 'Create or update the owned Coolify Compose stack';
         }
         $storages = $profileOptions['storages'] ?? $this->config['storages'] ?? [];
         if (\is_array($storages)) {
@@ -850,15 +826,14 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
         foreach ($this->desiredDomains($project, $profile) as $domain) {
             $actions[] = 'Route domain through Coolify proxy: '.$domain;
         }
-        $actions = [...$actions, ...$deletions, 'Queue Coolify deployments'];
         $pullRequestId = $this->pullRequestId($profile);
-        if ($pullRequestId !== '') {
-            $actions[] = 'Deploy Coolify pull request preview #'.$pullRequestId;
-            $previewDomains = $this->profileOptions($profile)['preview_domains'] ?? $this->config['preview_domains'] ?? null;
-            if (\is_array($previewDomains)) {
-                $actions[] = 'Update Coolify preview domains for pull request #'.$pullRequestId;
-            }
-        }
+        $actions = [
+            ...$actions,
+            ...$deletions,
+            $pullRequestId === ''
+                ? 'Queue Coolify deployments'
+                : 'Queue Coolify deployments of the separate preview application for pull request #'.$pullRequestId,
+        ];
 
         return [
             'provider' => $this->getName(),
@@ -887,10 +862,11 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
         }
 
         try {
+            $this->assertPreviewBranch($profile);
             $client = $this->getClient();
             [$projectUuid, $environmentUuid, $environmentName] = $this->resolveEnvironment($client, $project, $profile);
             $serverUuid = $this->configuredServerUuid($profile);
-            $app = $this->ensureApplication($client, $project, $profile, $projectUuid, $environmentUuid, $environmentName, $serverUuid, $this->resourceName($project, $profile), null);
+            $app = $this->ensureApplication($client, $project, $profile, $projectUuid, $environmentUuid, $environmentName, $serverUuid, $this->scopedResourceName($project, $profile), null);
             $applicationUuid = $this->resourceUuid($app);
             $applicationDestination = $this->effectiveApplicationOptions($profile)['destination_uuid'] ?? '';
             $this->reconcileResourceDestination($client, 'applications', $applicationUuid, $app, $serverUuid,
@@ -910,58 +886,25 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
             $databaseEnvironment = $this->applyDatabases($client, $project, $profile, $projectUuid, $environmentUuid, $environmentName, $serverUuid);
             $databaseEnvironment = $this->completeDatabaseEnvironment($project, $profile, $databaseEnvironment);
             $this->applyEnvironment($client, $applicationUuid, $project, $profile, $databaseEnvironment);
-            $this->applyStorages($client, $applicationUuid, $profile);
-            if ($this->pullRequestId($profile) === '') {
-                $this->applyScheduledTasks($client, $applicationUuid, $project, $profile, 'applications', 'application');
-            }
+            $this->applyStorages($client, $applicationUuid, $profile, $this->scopedStorages($profile));
+            $this->applyScheduledTasks($client, $applicationUuid, $project, $profile, 'applications', 'application');
             $desiredWorkerNames = $this->applyWorkers($client, $project, $profile, $projectUuid, $environmentUuid, $environmentName, $serverUuid, $databaseEnvironment);
-            $serviceUuid = null;
-            if ($this->pullRequestId($profile) === '') {
-                $serviceUuid = $this->applyCustomService($client, $project, $profile, $projectUuid, $environmentUuid, $environmentName, $serverUuid, $databaseEnvironment);
-                if ($serviceUuid !== null) {
-                    $this->applyScheduledTasks($client, $serviceUuid, $project, $profile, 'services', 'service');
-                }
+            $serviceUuid = $this->applyCustomService($client, $project, $profile, $projectUuid, $environmentUuid, $environmentName, $serverUuid, $databaseEnvironment);
+            if ($serviceUuid !== null) {
+                $this->applyScheduledTasks($client, $serviceUuid, $project, $profile, 'services', 'service');
             }
 
-            $pullRequestId = $this->pullRequestId($profile);
-            $dockerTag = $this->sourceType($profile) === 'docker_image' && $pullRequestId !== ''
-                ? $this->profileOption($profile, 'docker_tag', $this->stringConfig('docker_tag'))
-                : '';
             $forceDeploy = $this->profileOptions($profile)['force_deploy'] ?? $this->config['force_deploy'] ?? false;
             $instantDeploy = ($this->effectiveApplicationOptions($profile)['instant_deploy'] ?? false) === true;
-            if ($pullRequestId === '') {
-                $start = $this->startApplicationResource($applicationUuid, $forceDeploy === true, $instantDeploy);
-                if (($start['message'] ?? null) === 'Deployment already queued for this commit.'
-                    && ! isset($start['deployment_uuid'])) {
-                    throw new \RuntimeException('Coolify already has a deployment queued for this commit and did not identify it. Check its status before retrying.');
-                }
-                $deploymentUuids = [$this->deploymentUuid($start)];
-            } else {
-                $deploy = $this->deployResource($client, $applicationUuid, $pullRequestId, $dockerTag, $forceDeploy === true);
-                $deploymentUuids = [$this->submittedApplicationDeployment($deploy, $applicationUuid)];
+            $start = $this->startApplicationResource($applicationUuid, $forceDeploy === true, $instantDeploy);
+            if (($start['message'] ?? null) === 'Deployment already queued for this commit.'
+                && ! isset($start['deployment_uuid'])) {
+                throw new \RuntimeException('Coolify already has a deployment queued for this commit and did not identify it. Check its status before retrying.');
             }
-            $previewDomains = $this->profileOptions($profile)['preview_domains'] ?? $this->config['preview_domains'] ?? null;
-            if ($pullRequestId !== '' && \is_array($previewDomains)) {
-                try {
-                    $this->updatePreviewDeploymentDomains(
-                        $applicationUuid,
-                        (int) $pullRequestId,
-                        $this->previewDomainSettingsForSsl($project, $profile, $previewDomains),
-                    );
-                } catch (\RuntimeException $exception) {
-                    if (\str_contains($exception->getMessage(), '(HTTP 404)')) {
-                        throw new \RuntimeException(
-                            "Coolify preview #{$pullRequestId} does not exist yet. For Git applications, open or reopen the pull request and let Coolify's configured webhook create the preview before applying preview_domains.",
-                            0,
-                            $exception,
-                        );
-                    }
-                    throw $exception;
-                }
-            }
+            $deploymentUuids = [$this->deploymentUuid($start)];
             if ($serviceUuid !== null) {
                 if ($forceDeploy === true) {
-                    $this->deployResource($client, $serviceUuid, '', '', true);
+                    $this->deployResource($client, $serviceUuid, true);
                 } else {
                     $servicePath = '/services/'.\rawurlencode($serviceUuid);
                     $service = $client->request('GET', $servicePath);
@@ -971,7 +914,7 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
                     $client->request('POST', $servicePath.'/'.$action);
                 }
             }
-            foreach ($this->ownedApplications($client, $project, $profile, $this->workerResourceTag($project, $profile)) as $worker) {
+            foreach ($this->ownedApplications($client, $project, $profile, $this->scopedResourceTag($project, $profile)) as $worker) {
                 $uuid = $this->resourceUuid($worker);
                 $workerName = \is_string($worker['name'] ?? null) ? $worker['name'] : '';
                 $restartOnDeploy = $desiredWorkerNames[$workerName] ?? false;
@@ -1013,7 +956,13 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
             $tag = $this->resourceTag($project, $profile);
             $ownedDatabases = $this->ownedDatabasesForProfile($client, $tag);
             $apps = $this->applicationInventoryWithTags($client, $this->list($client->requestInventory('/applications')), $tag);
-            $services = $this->ownedServices($client, $tag);
+            $services = \array_filter(
+                $this->serviceInventoryWithTags($client, '/services', $tag),
+                fn (array $service): bool => $this->hasTag($service, self::MARKER) && \array_filter(
+                    $this->tagNames($service['tags'] ?? []),
+                    static fn (string $name): bool => $name === $tag || \str_starts_with($name, $tag.'-pr-'),
+                ) !== [],
+            );
             $serviceUuids = [];
             foreach ($services as $service) {
                 $uuid = $service['uuid'] ?? null;
@@ -1042,10 +991,10 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
                     }
                     $pullRequestId = \substr($resourceTag, \strlen($previewTagPrefix));
                     if (\filter_var($pullRequestId, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]) !== false) {
-                        $workerPrefix = $this->workerResourceName($project, $profile, $pullRequestId).'-';
-                        $workerType = \substr($app['name'], \strlen($workerPrefix));
-                        if (\str_starts_with($app['name'], $workerPrefix)
-                            && (\str_starts_with($workerType, 'queue-') || \str_starts_with($workerType, 'daemon-'))) {
+                        $previewName = $this->scopedResourceName($project, $profile, $pullRequestId);
+                        if ($app['name'] === $previewName
+                            || \str_starts_with($app['name'], $previewName.'-queue-')
+                            || \str_starts_with($app['name'], $previewName.'-daemon-')) {
                             $uuid = $this->resourceUuid($app);
                             if ($uuid !== '') {
                                 $applicationUuids[$uuid] = $uuid;
@@ -1132,9 +1081,6 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
         }
         $subServiceName = $options['sub_service_name'] ?? $this->config['sub_service_name'] ?? null;
         if ($subServiceName !== null) {
-            if ($this->pullRequestId($profile) !== '') {
-                throw new \InvalidArgumentException('Coolify PR preview logs cannot target sub_service_name because the separately managed Compose service remains shared with production.');
-            }
             if (! \is_string($subServiceName) || \trim($subServiceName) === '') {
                 throw new \InvalidArgumentException('Coolify service logs require a non-empty sub_service_name.');
             }
@@ -1153,16 +1099,10 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
             throw new \RuntimeException('The Shipper-managed Coolify application was not found.');
         }
         $uuid = $this->resourceUuid($app);
-        $pullRequestId = $this->pullRequestId($profile);
-        $logPath = $pullRequestId !== ''
-            ? '/applications/'.\rawurlencode($uuid).'/previews/'.\rawurlencode($pullRequestId).'/logs'
-            : '/applications/'.\rawurlencode($uuid).'/logs';
-        $response = $pullRequestId !== ''
-            ? $this->previewApplicationLogs($uuid, (int) $pullRequestId, $lines, $showTimestamps)
-            : $this->getClient()->request('GET', $logPath.'?'.\http_build_query([
-                'lines' => $lines,
-                'show_timestamps' => $showTimestamps,
-            ]));
+        $response = $this->getClient()->request('GET', '/applications/'.\rawurlencode($uuid).'/logs?'.\http_build_query([
+            'lines' => $lines,
+            'show_timestamps' => $showTimestamps,
+        ]));
         $logs = $response['logs'] ?? '';
         if (! \is_string($logs) || $logs === '') {
             return [];
@@ -1173,8 +1113,7 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
 
     private function findManagedServiceUuid(object $project, object $profile): string
     {
-        $tag = $this->resourceTag($project, $profile);
-        foreach ($this->ownedServices($this->getClient(), $tag) as $service) {
+        foreach ($this->ownedServices($this->getClient(), $this->scopedResourceTag($project, $profile)) as $service) {
             $uuid = $this->resourceUuid($service);
             if ($uuid !== '') {
                 return $uuid;
@@ -1196,14 +1135,8 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
         if ($declaration === null) {
             throw new \InvalidArgumentException("Coolify database_log_name '{$databaseLogName}' does not match a declared Shipper database.");
         }
-        $resourceName = $this->slug($this->interpolate($declaration['name'], $project, $profile));
-        $tag = $this->resourceTag($project, $profile);
-        if (($pullRequestId = $this->pullRequestId($profile)) !== '') {
-            $suffix = '-pr-'.$pullRequestId;
-            $resourceName = \substr($resourceName, 0, 50 - \strlen($suffix)).$suffix;
-            $tag .= $suffix;
-        }
-        foreach ($this->ownedDatabases($this->getClient(), $tag) as $database) {
+        $resourceName = $this->databaseResourceName($declaration['name'], $project, $profile);
+        foreach ($this->ownedDatabases($this->getClient(), $this->scopedResourceTag($project, $profile)) as $database) {
             if (($database['name'] ?? null) === $resourceName) {
                 $uuid = $this->resourceUuid($database);
                 if ($uuid !== '') {
@@ -1217,12 +1150,12 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
 
     private function findManagedWorkloadUuid(object $project, object $profile, string $workloadName): string
     {
-        $prefix = $this->workerResourceName($project, $profile).'-';
+        $prefix = $this->scopedResourceName($project, $profile).'-';
         if (! \str_starts_with($workloadName, $prefix)
             || (! \str_starts_with($workloadName, $prefix.'queue-') && ! \str_starts_with($workloadName, $prefix.'daemon-'))) {
             throw new \InvalidArgumentException("Coolify workload_log_name must identify a generated queue or daemon application for the current deployment scope.");
         }
-        foreach ($this->ownedApplications($this->getClient(), $project, $profile, $this->workerResourceTag($project, $profile)) as $worker) {
+        foreach ($this->ownedApplications($this->getClient(), $project, $profile, $this->scopedResourceTag($project, $profile)) as $worker) {
             if (($worker['name'] ?? null) === $workloadName) {
                 $uuid = $this->resourceUuid($worker);
                 if ($uuid !== '') {
@@ -1499,7 +1432,7 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
         $app = $this->findApplication($this->getClient(), $project, $profile);
         $pullRequestId = $this->pullRequestId($profile);
         if ($app === null) {
-            $resources = $this->orphanedManagedResourceStatuses($project, $profile, $pullRequestId);
+            $resources = $this->orphanedManagedResourceStatuses($project, $profile);
 
             return [
                 'provider' => 'coolify',
@@ -1513,34 +1446,24 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
         $application = $this->getClient()->request('GET', '/applications/'.\rawurlencode($uuid));
         $runningDeployments = $this->list($this->getClient()->requestInventory('/deployments'));
         $applicationId = $application['id'] ?? $app['id'] ?? null;
-        $deployments = \array_values(\array_filter($runningDeployments, static function (array $deployment) use ($applicationId, $pullRequestId): bool {
+        $deployments = \array_values(\array_filter($runningDeployments, static function (array $deployment) use ($applicationId): bool {
             if ($applicationId === null || ! isset($deployment['application_id'])
                 || (string) $deployment['application_id'] !== (string) $applicationId) {
                 return false;
             }
-            $deploymentPullRequestId = (string) ($deployment['pull_request_id'] ?? '');
-
-            return $pullRequestId !== ''
-                ? $deploymentPullRequestId === $pullRequestId
-                : ($deploymentPullRequestId === '' || $deploymentPullRequestId === '0');
+            return \in_array((string) ($deployment['pull_request_id'] ?? ''), ['', '0'], true);
         }));
         $deploymentHistory = \array_values(\array_filter(
             $this->applicationDeployments($uuid, 0, 20),
-            static function (array $deployment) use ($pullRequestId): bool {
-                $deploymentPullRequestId = (string) ($deployment['pull_request_id'] ?? '');
-
-                return $pullRequestId !== ''
-                    ? $deploymentPullRequestId === $pullRequestId
-                    : ($deploymentPullRequestId === '' || $deploymentPullRequestId === '0');
-            },
+            static fn (array $deployment): bool => \in_array((string) ($deployment['pull_request_id'] ?? ''), ['', '0'], true),
         ));
         if (\count(\array_filter($deploymentHistory, static fn (array $deployment): bool => \is_string($deployment['created_at'] ?? null))) > 0) {
             \usort($deploymentHistory, static fn (array $left, array $right): int =>
                 \strcmp((string) ($right['created_at'] ?? ''), (string) ($left['created_at'] ?? '')));
         }
-        $workerPrefix = $this->workerResourceName($project, $profile).'-';
+        $workerPrefix = $this->scopedResourceName($project, $profile).'-';
         $workloads = [];
-        foreach ($this->ownedApplications($this->getClient(), $project, $profile, $this->workerResourceTag($project, $profile)) as $worker) {
+        foreach ($this->ownedApplications($this->getClient(), $project, $profile, $this->scopedResourceTag($project, $profile)) as $worker) {
             $name = $worker['name'] ?? null;
             if (! \is_string($name)
                 || ! \str_starts_with($name, $workerPrefix)
@@ -1561,7 +1484,7 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
             ];
         }
         $serviceStatus = null;
-        foreach ($pullRequestId === '' ? $this->ownedServices($this->getClient(), $this->resourceTag($project, $profile)) : [] as $managedService) {
+        foreach ($this->ownedServices($this->getClient(), $this->scopedResourceTag($project, $profile)) as $managedService) {
             $serviceUuid = $this->resourceUuid($managedService);
             if ($serviceUuid === '') {
                 break;
@@ -1578,7 +1501,7 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
             ];
             break;
         }
-        $databaseStatuses = $this->standaloneDatabaseStatuses($project, $profile, $pullRequestId);
+        $databaseStatuses = $this->standaloneDatabaseStatuses($project, $profile);
 
         return [
             'provider' => 'coolify',
@@ -1602,9 +1525,6 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
     /** @return list<array<string, mixed>> */
     private function scheduledTaskStatuses(string $resourceType, string $resourceUuid, object $project, object $profile): array
     {
-        if ($this->pullRequestId($profile) !== '') {
-            return [];
-        }
         $prefix = 'shipper-'.$this->projectProfileHash($project, $profile).'-';
         $tasks = [];
         foreach ($this->scheduledTasks($resourceType, $resourceUuid) as $task) {
@@ -1639,19 +1559,15 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
     }
 
     /** @return list<array{uuid: string, name: mixed, type: mixed, status: mixed}> */
-    private function standaloneDatabaseStatuses(object $project, object $profile, string $pullRequestId): array
+    private function standaloneDatabaseStatuses(object $project, object $profile): array
     {
-        $databaseTag = $this->resourceTag($project, $profile);
-        if ($pullRequestId !== '') {
-            $databaseTag .= '-pr-'.$pullRequestId;
-        }
+        $databaseTag = $this->scopedResourceTag($project, $profile);
         $databaseStatuses = [];
         $backupOptions = $this->profileOptions($profile)['database_backups'] ?? $this->config['database_backups'] ?? [];
         $declaredDatabases = [];
-        if ($pullRequestId === '' && \is_array($backupOptions)) {
+        if (\is_array($backupOptions)) {
             foreach ($this->databaseDeclarations($project, $profile) as $declaration) {
-                $logicalName = $this->interpolate($declaration['name'], $project, $profile);
-                $databaseName = $this->slug($logicalName);
+                $databaseName = $this->databaseResourceName($declaration['name'], $project, $profile);
                 $backup = $backupOptions[$declaration['name']] ?? null;
                 if (\is_array($backup) && \is_string($backup['uuid'] ?? null) && $backup['uuid'] !== '') {
                     $declaredDatabases[$databaseName] = $backup['uuid'];
@@ -1689,11 +1605,11 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
     }
 
     /** @return array{workloads: list<array<string, mixed>>, service: array<string, mixed>|null, databases: list<array<string, mixed>>} */
-    private function orphanedManagedResourceStatuses(object $project, object $profile, string $pullRequestId): array
+    private function orphanedManagedResourceStatuses(object $project, object $profile): array
     {
-        $workerPrefix = $this->workerResourceName($project, $profile).'-';
+        $workerPrefix = $this->scopedResourceName($project, $profile).'-';
         $workloads = [];
-        foreach ($this->ownedApplications($this->getClient(), $project, $profile, $this->workerResourceTag($project, $profile)) as $worker) {
+        foreach ($this->ownedApplications($this->getClient(), $project, $profile, $this->scopedResourceTag($project, $profile)) as $worker) {
             $name = $worker['name'] ?? null;
             if (! \is_string($name)
                 || ! \str_starts_with($name, $workerPrefix)
@@ -1710,7 +1626,7 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
             ];
         }
         $serviceStatus = null;
-        foreach ($pullRequestId === '' ? $this->ownedServices($this->getClient(), $this->resourceTag($project, $profile)) : [] as $managedService) {
+        foreach ($this->ownedServices($this->getClient(), $this->scopedResourceTag($project, $profile)) as $managedService) {
             $uuid = $this->resourceUuid($managedService);
             if ($uuid !== '') {
                 $service = $this->serviceResource($uuid);
@@ -1729,7 +1645,7 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
         return [
             'workloads' => $workloads,
             'service' => $serviceStatus,
-            'databases' => $this->standaloneDatabaseStatuses($project, $profile, $pullRequestId),
+            'databases' => $this->standaloneDatabaseStatuses($project, $profile),
         ];
     }
 
@@ -1786,8 +1702,8 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
             // every owned worker before queuing any rollback so a missing retained
             // image cannot leave the primary application and workers on different code.
             $rollbackTargets = [['uuid' => $uuid, 'commit' => $commit]];
-            $workerPrefix = $this->workerResourceName($project, $profile);
-            foreach ($this->ownedApplications($client, $project, $profile, $this->workerResourceTag($project, $profile)) as $worker) {
+            $workerPrefix = $this->scopedResourceName($project, $profile);
+            foreach ($this->ownedApplications($client, $project, $profile, $this->scopedResourceTag($project, $profile)) as $worker) {
                 $workerName = $worker['name'] ?? '';
                 if (! \is_string($workerName)
                     || (! \str_starts_with($workerName, $workerPrefix.'-queue-')
@@ -1869,7 +1785,7 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
 
         $sites = [];
         $client = $this->getClient();
-        $app = $this->findApplicationIfPresent($client, $project, $profile);
+        $app = $this->findApplicationIfPresent($client, $project, $profile, true);
         if ($app !== null) {
             $uuid = $this->resourceUuid($app);
             $detail = $client->request('GET', '/applications/'.\rawurlencode($uuid));
@@ -1901,7 +1817,7 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
     /** @return array<int, array{site_id: int, domain: string}> */
     private function listApplicationPreviewSites(object $project, object $profile): array
     {
-        $app = $this->findApplicationIfPresent($this->getClient(), $project, $profile);
+        $app = $this->findApplicationIfPresent($this->getClient(), $project, $profile, true);
         $sites = [];
         $listedPullRequestIds = [];
         if ($app !== null) {
@@ -2253,7 +2169,7 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
 
         $this->lastError = '';
         try {
-            $app = $this->findApplication($this->getClient(), $project, $profile);
+            $app = $this->findApplication($this->getClient(), $project, $profile, true);
             if ($app !== null && $this->siteId($this->resourceUuid($app)) === $siteId) {
                 $this->lastError = 'Refusing to remove the production Coolify application through preview-site cleanup.';
 
@@ -2281,7 +2197,7 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
             $client = $this->getClient();
             $previewTag = $this->resourceTag($project, $profile).'-pr-'.$pullRequestId;
             $ownedDatabases = $this->ownedDatabases($client, $previewTag);
-            $app = $this->findApplicationIfPresent($client, $project, $profile);
+            $app = $this->findApplicationIfPresent($client, $project, $profile, true);
             if ($app !== null && (! $this->hasTag($app, self::MARKER)
                 || ! $this->hasTag($app, $this->resourceTag($project, $profile)))) {
                 throw new \RuntimeException('The Shipper-managed Coolify application was not found or is not owned.');
@@ -2293,7 +2209,9 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
                     throw new \RuntimeException('Coolify preview parent identity does not match the requested application.');
                 }
             }
-            $workers = $this->ownedApplications($client, $project, $profile, $previewTag);
+            $previewApplications = $this->ownedApplications($client, $project, $profile, $previewTag);
+            $previewServices = $this->ownedServices($client, $previewTag);
+            // Coolify's own previews, and those made by earlier provider versions, belong to the parent application.
             if ($app !== null) {
                 $uuid = $this->resourceUuid($app);
                 try {
@@ -2304,15 +2222,13 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
                     }
                 }
             }
-            foreach ($workers as $worker) {
-                $workerUuid = $this->resourceUuid($worker);
-                $workerName = $worker['name'] ?? '';
-                $workerPrefix = $this->workerResourceName($project, $profile, (string) $pullRequestId);
-                if ($workerUuid !== '' && \is_string($workerName)
-                    && (\str_starts_with($workerName, $workerPrefix.'-queue-')
-                        || \str_starts_with($workerName, $workerPrefix.'-daemon-'))
-                    && ($worker['name'] ?? '') !== $this->resourceName($project, $profile)) {
-                    $client->request('DELETE', '/applications/'.\rawurlencode($workerUuid));
+            $previewName = $this->scopedResourceName($project, $profile, (string) $pullRequestId);
+            foreach ($previewApplications as $previewApplication) {
+                $name = $previewApplication['name'];
+                if ($name === $previewName
+                    || \str_starts_with($name, $previewName.'-queue-')
+                    || \str_starts_with($name, $previewName.'-daemon-')) {
+                    $client->request('DELETE', '/applications/'.\rawurlencode($this->resourceUuid($previewApplication)));
                 }
             }
             foreach ($ownedDatabases as $database) {
@@ -2320,6 +2236,10 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
                 if ($databaseUuid !== '') {
                     $client->request('DELETE', '/databases/'.\rawurlencode($databaseUuid));
                 }
+            }
+
+            foreach ($previewServices as $service) {
+                $client->request('DELETE', '/services/'.\rawurlencode($this->resourceUuid($service)));
             }
 
             return true;
@@ -4649,8 +4569,9 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
     /** @return array<string, mixed> */
     private function ensureApplication(CoolifyApiClient $client, object $project, object $profile, string $projectUuid, string $environmentUuid, string $environmentName, string $serverUuid, string $name, ?string $startCommand, ?string $ownershipTag = null): array
     {
-        $tag = $ownershipTag ?? $this->resourceTag($project, $profile);
-        $appUuid = $startCommand === null
+        $tag = $ownershipTag ?? $this->scopedResourceTag($project, $profile);
+        $isPullRequest = $this->pullRequestId($profile) !== '';
+        $appUuid = $startCommand === null && ! $isPullRequest
             ? $this->profileOption($profile, 'application_uuid', $this->stringConfig('application_uuid'))
             : '';
         $app = null;
@@ -4690,9 +4611,6 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
             'is_force_https_enabled' => $this->sslEnabled($project),
             'domains' => \implode(',', $domains),
         ];
-        if ($startCommand === null && $this->pullRequestId($profile) !== '') {
-            $payload['is_preview_deployments_enabled'] = true;
-        }
         if ($sourceType === 'git') {
             $payload['git_repository'] = $source;
             $payload['git_branch'] = $branch;
@@ -4701,7 +4619,7 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
         } elseif ($sourceType === 'docker_image') {
             $payload['docker_registry_image_name'] = $this->dockerImage($profile);
             $imageTag = $this->profileOption($profile, 'docker_registry_image_tag', $this->stringConfig('docker_registry_image_tag'));
-            if ($startCommand !== null && $this->pullRequestId($profile) !== '') {
+            if ($isPullRequest) {
                 $previewTag = $this->profileOption($profile, 'docker_tag', $this->stringConfig('docker_tag'));
                 if ($previewTag !== '') {
                     $imageTag = $previewTag;
@@ -4774,6 +4692,14 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
         $applicationSettings = $this->profileOptions($profile)['application'] ?? $this->config['application'] ?? [];
         if (\is_array($applicationSettings)) {
             $payload = \array_merge($payload, \array_intersect_key($applicationSettings, \array_flip($this->applicationOptionFields())));
+        }
+        if ($isPullRequest) {
+            // This application is the preview; Coolify must not create further previews from it.
+            $payload['is_preview_deployments_enabled'] = false;
+            if ($sourceType === 'docker_image' && ($imageTag ?? '') !== '') {
+                $payload['docker_registry_image_tag'] = $imageTag;
+            }
+            $payload = \array_merge($payload, $this->previewDomainPayload($project, $profile));
         }
         if ($startCommand !== null && $sourceType === 'git') {
             $payload['is_auto_deploy_enabled'] = false;
@@ -4917,15 +4843,18 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
         if (! \is_array($previewVariables)) {
             throw new \RuntimeException('Coolify preview_environment_variables must be a map of variable names to string values.');
         }
-        $isPreview = $this->pullRequestId($profile) !== '';
         $databaseEnvironment = $this->completeDatabaseEnvironment($project, $profile, $databaseEnvironment);
-        $variables = \array_merge($databaseEnvironment, $isPreview ? $previewVariables : $this->environmentVariables($project, $profile));
+        $variables = \array_merge($databaseEnvironment, $this->deploymentEnvironment($project, $profile));
+        if ($this->pullRequestId($profile) !== '') {
+            // The separate preview application has no preview scope of its own.
+            $previewVariables = null;
+        }
         $buildPack = $this->effectiveBuildPack($profile);
         if ($this->sourceType($profile) === 'git'
             && \method_exists($project, 'phpVersion') && \trim($project->phpVersion()) !== '') {
             if ($buildPack === 'nixpacks') {
                 $variables['NIXPACKS_PHP_VERSION'] = \trim($project->phpVersion());
-                if (! $isPreview) {
+                if ($previewVariables !== null) {
                     $previewVariables['NIXPACKS_PHP_VERSION'] = \trim($project->phpVersion());
                 }
             }
@@ -4933,24 +4862,22 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
         $railpackExtensions = $this->profileOption($profile, 'railpack_php_extensions', $this->stringConfig('railpack_php_extensions'));
         if ($railpackExtensions !== '' && $this->sourceType($profile) === 'git' && $buildPack === 'railpack') {
             $variables['RAILPACK_PHP_EXTENSIONS'] = \implode(',', \array_map('trim', \explode(',', $railpackExtensions)));
-            if (! $isPreview) {
+            if ($previewVariables !== null) {
                 $previewVariables['RAILPACK_PHP_EXTENSIONS'] = $variables['RAILPACK_PHP_EXTENSIONS'];
             }
         }
         $scopedVariables = [];
         // Coolify copies a newly created production variable into the preview scope
         // unless that key exists there, so create the preview values first.
-        if (! $isPreview) {
-            foreach ($previewVariables as $key => $value) {
-                $scopedVariables[] = [$key, $value, true];
-            }
+        foreach ($previewVariables ?? [] as $key => $value) {
+            $scopedVariables[] = [$key, $value, true];
         }
         foreach ($variables as $key => $value) {
-            $scopedVariables[] = [$key, $value, $isPreview];
+            $scopedVariables[] = [$key, $value, false];
         }
         $desiredKeys = [];
         foreach ($scopedVariables as [$key, $value, $previewScope]) {
-            if (is_string($key) && is_string($value) && $previewScope === $isPreview) {
+            if (is_string($key) && is_string($value) && ! $previewScope) {
                 $desiredKeys[$key] = true;
             }
         }
@@ -4968,7 +4895,7 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
                 $previewScope = (bool) ($existing['is_preview'] ?? false);
                 $scopeAndKey = ($previewScope ? 'preview:' : 'production:').$key;
                 $existingVariablesByScopeAndKey[$scopeAndKey] = $existing;
-                if ($previewScope === $isPreview
+                if (! $previewScope
                     && ($existing['comment'] ?? null) === self::ENVIRONMENT_MARKER
                     && ! isset($desiredKeys[$key])) {
                     $variableUuid = $this->resourceUuid($existing);
@@ -5017,6 +4944,28 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
         return \array_intersect_key($variableOptions, $allowed);
     }
 
+    /**
+     * Variables for the application this deployment creates. An explicit
+     * pull_request_id can select any profile, including production, so those
+     * previews receive only preview_environment_variables.
+     *
+     * @return array<string, mixed>
+     */
+    private function deploymentEnvironment(object $project, object $profile): array
+    {
+        if ($this->pullRequestId($profile) === '') {
+            return $this->environmentVariables($project, $profile);
+        }
+        $preview = $this->profileOptions($profile)['preview_environment_variables'] ?? $this->config['preview_environment_variables'] ?? [];
+        if (! \is_array($preview)) {
+            throw new \RuntimeException('Coolify preview_environment_variables must be a map of variable names to string values.');
+        }
+
+        return $this->configuredPullRequestId($profile) === null
+            ? \array_merge($this->environmentVariables($project, $profile), $preview)
+            : $preview;
+    }
+
     /** @return array<string, string> */
     private function environmentVariables(object $project, object $profile): array
     {
@@ -5050,7 +4999,7 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
             $storage = \array_intersect_key($storage, \array_flip([
                 'type', 'name', 'mount_path', 'content', 'is_directory', 'fs_path', 'host_path', 'is_preview_suffix_enabled',
             ]));
-            if ($this->previewDeploymentsEnabled($profile)) {
+            if ($this->pullRequestId($profile) === '' && $this->previewDeploymentsEnabled($profile)) {
                 $storage['is_preview_suffix_enabled'] ??= true;
             }
             $matching = null;
@@ -5303,7 +5252,7 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
             : '';
         $hasCustomCompose = \is_string($compose) && \trim($compose) !== '';
         if (! $this->declaresCustomService($profile)) {
-            $tag = $this->resourceTag($project, $profile);
+            $tag = $this->scopedResourceTag($project, $profile);
             foreach ($this->ownedServices($client, $tag) as $service) {
                 $uuid = $this->resourceUuid($service);
                 if ($uuid !== '') {
@@ -5312,11 +5261,10 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
             }
             return null;
         }
-        $tag = $this->resourceTag($project, $profile);
-        $name = $this->slug($this->resourceName($project, $profile).'-stack');
-        $configuredName = \is_array($serviceSettings) && \is_string($serviceSettings['name'] ?? null)
+        $tag = $this->scopedResourceTag($project, $profile);
+        $configuredName = $this->previewScopedName(\is_array($serviceSettings) && \is_string($serviceSettings['name'] ?? null)
             ? $serviceSettings['name']
-            : $name;
+            : $this->slug($this->resourceName($project, $profile).'-stack'), $profile);
         $customTags = \is_array($serviceSettings) && \is_array($serviceSettings['tags'] ?? null)
             ? $this->tagNames($serviceSettings['tags'])
             : [];
@@ -5406,7 +5354,7 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
         }
         $this->applyServiceStorageFeatures($client, $uuid, $profile, \is_array($serviceSettings) ? $serviceSettings : []);
         $this->applyServiceComponentOptions($client, $uuid, \is_array($serviceSettings) ? $serviceSettings : []);
-        $desiredEnvironment = \array_merge($databaseEnvironment, $this->environmentVariables($project, $profile));
+        $desiredEnvironment = \array_merge($databaseEnvironment, $this->deploymentEnvironment($project, $profile));
         $existingEnvironment = $this->list($client->requestInventory('/services/'.\rawurlencode($uuid).'/envs'));
         $existingEnvironmentByKey = [];
         foreach ($existingEnvironment as $variable) {
@@ -5441,8 +5389,7 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
         $this->assertUniqueDatabaseNames($project, $profile);
         $databases = $this->databaseDeclarations($project, $profile);
         $applicationEnvironment = [];
-        $baseTag = $this->resourceTag($project, $profile);
-        $scopeTag = $this->pullRequestId($profile) !== '' ? $baseTag.'-pr-'.$this->pullRequestId($profile) : $baseTag;
+        $scopeTag = $this->scopedResourceTag($project, $profile);
         $inventory = $this->databaseInventoryWithTags($client, $scopeTag);
         $wantedTags = [];
         foreach ($databases as $database) {
@@ -5716,13 +5663,18 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
 
     private function databaseResourceName(string $name, object $project, object $profile): string
     {
-        $name = $this->slug($this->interpolate($name, $project, $profile));
-        if (($pullRequestId = $this->pullRequestId($profile)) !== '') {
-            $suffix = '-pr-'.$pullRequestId;
-            $name = \substr($name, 0, 50 - \strlen($suffix)).$suffix;
-        }
+        return $this->previewScopedName($this->slug($this->interpolate($name, $project, $profile)), $profile);
+    }
 
-        return $name;
+    private function previewScopedName(string $name, object $profile): string
+    {
+        $pullRequestId = $this->pullRequestId($profile);
+        if ($pullRequestId === '') {
+            return $name;
+        }
+        $suffix = '-pr-'.$pullRequestId;
+
+        return \substr($name, 0, 50 - \strlen($suffix)).$suffix;
     }
 
     private function assertUniqueDatabaseNames(object $project, object $profile): void
@@ -6066,13 +6018,7 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
      */
     private function completeDatabaseEnvironment(object $project, object $profile, array $generated): array
     {
-        $explicit = $this->pullRequestId($profile) !== ''
-            ? ($this->profileOptions($profile)['preview_environment_variables'] ?? $this->config['preview_environment_variables'] ?? [])
-            : $this->environmentVariables($project, $profile);
-        if (! \is_array($explicit)) {
-            throw new \RuntimeException('Coolify preview_environment_variables must be a map.');
-        }
-        $effective = \array_merge($generated, $explicit);
+        $effective = \array_merge($generated, $this->deploymentEnvironment($project, $profile));
         $primarySelected = false;
         foreach ($this->databaseDeclarations($project, $profile) as $database) {
             $type = \strtolower($database['type']);
@@ -6524,7 +6470,7 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
     {
         $workerSlug = $this->slug($name).'-'.\substr(\hash('sha256', $name), 0, 8);
 
-        return $this->workerResourceName($project, $profile).'-'.$workerSlug.'-'.$replica;
+        return $this->scopedResourceName($project, $profile).'-'.$workerSlug.'-'.$replica;
     }
 
     /**
@@ -6535,9 +6481,9 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
      */
     private function undeclaredWorkers(CoolifyApiClient $client, object $project, object $profile, array $desiredWorkerNames): array
     {
-        $workerPrefix = $this->workerResourceName($project, $profile);
+        $workerPrefix = $this->scopedResourceName($project, $profile);
         $undeclared = [];
-        foreach ($this->ownedApplications($client, $project, $profile, $this->workerResourceTag($project, $profile)) as $app) {
+        foreach ($this->ownedApplications($client, $project, $profile, $this->scopedResourceTag($project, $profile)) as $app) {
             $name = $app['name'] ?? '';
             if (\is_string($name) && ! isset($desiredWorkerNames[$name]) && $this->resourceUuid($app) !== ''
                 && (\str_starts_with($name, $workerPrefix.'-queue-') || \str_starts_with($name, $workerPrefix.'-daemon-'))) {
@@ -6608,7 +6554,7 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
         for ($replica = 1; $replica <= $count; $replica++) {
             $workerName = $this->workerReplicaName($project, $profile, $name, $replica);
             $desiredWorkerNames[$workerName] = $restartOnDeploy;
-            $worker = $this->ensureApplication($client, $project, $profile, $projectUuid, $environmentUuid, $environmentName, $serverUuid, $workerName, $command, $this->workerResourceTag($project, $profile));
+            $worker = $this->ensureApplication($client, $project, $profile, $projectUuid, $environmentUuid, $environmentName, $serverUuid, $workerName, $command, $this->scopedResourceTag($project, $profile));
             $workerUuid = $this->resourceUuid($worker);
             if ($workerUuid !== '') {
                 $applicationDestination = $this->effectiveApplicationOptions($profile)['destination_uuid'] ?? '';
@@ -6659,13 +6605,17 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
                     );
                 }
                 $this->applyEnvironment($client, $workerUuid, $project, $profile, $databaseEnvironment);
-                $this->applyStorages($client, $workerUuid, $profile, $this->workerStorages($profile), false);
+                $this->applyStorages($client, $workerUuid, $profile, $this->scopedStorages($profile), false);
             }
         }
     }
 
-    /** @return array<int, array<string, mixed>> */
-    private function workerStorages(object $profile): array
+    /**
+     * Docker volume names are shared across a server, so each preview gets its own.
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    private function scopedStorages(object $profile): array
     {
         $options = $this->profileOptions($profile);
         $storages = $options['storages'] ?? $this->config['storages'] ?? [];
@@ -6677,9 +6627,8 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
             return $storages;
         }
         foreach ($storages as &$storage) {
-            if (($storage['type'] ?? null) === 'persistent' && \is_string($storage['name'] ?? null)) {
+            if (\is_array($storage) && ($storage['type'] ?? null) === 'persistent' && \is_string($storage['name'] ?? null)) {
                 $storage['name'] .= '-pr-'.$pullRequestId;
-                $storage['is_preview_suffix_enabled'] = false;
             }
         }
         unset($storage);
@@ -6702,7 +6651,7 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
             }
         }
 
-        $response = $this->deployResource($client, $workerUuid, '', '', $force);
+        $response = $this->deployResource($client, $workerUuid, $force);
 
         return $this->submittedApplicationDeployment($response, $workerUuid);
     }
@@ -6831,7 +6780,7 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
         ));
     }
 
-    private function workerResourceName(object $project, object $profile, ?string $pullRequestId = null): string
+    private function scopedResourceName(object $project, object $profile, ?string $pullRequestId = null): string
     {
         $name = $this->resourceName($project, $profile);
         $pullRequestId ??= $this->pullRequestId($profile);
@@ -6839,7 +6788,7 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
         return $pullRequestId === '' ? $name : $name.'-pr-'.$pullRequestId;
     }
 
-    private function workerResourceTag(object $project, object $profile): string
+    private function scopedResourceTag(object $project, object $profile): string
     {
         $tag = $this->resourceTag($project, $profile);
         $pullRequestId = $this->pullRequestId($profile);
@@ -6847,16 +6796,20 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
         return $pullRequestId === '' ? $tag : $tag.'-pr-'.$pullRequestId;
     }
 
-    private function findApplication(CoolifyApiClient $client, object $project, object $profile): ?array
+    /** @param bool $parent Find the profile's own application instead of its pull request preview. */
+    private function findApplication(CoolifyApiClient $client, object $project, object $profile, bool $parent = false): ?array
     {
-        $uuid = $this->profileOption($profile, 'application_uuid', $this->stringConfig('application_uuid'));
+        $isPreview = ! $parent && $this->pullRequestId($profile) !== '';
+        $uuid = $isPreview ? '' : $this->profileOption($profile, 'application_uuid', $this->stringConfig('application_uuid'));
         if ($uuid !== '') {
             $app = $this->readOwnedApplication($client, $uuid, $this->resourceTag($project, $profile));
 
             return $app;
         }
-        foreach ($this->ownedApplications($client, $project, $profile) as $app) {
-            if (($app['name'] ?? null) === $this->resourceName($project, $profile)) {
+        $name = $isPreview ? $this->scopedResourceName($project, $profile) : $this->resourceName($project, $profile);
+        $tag = $isPreview ? $this->scopedResourceTag($project, $profile) : $this->resourceTag($project, $profile);
+        foreach ($this->ownedApplications($client, $project, $profile, $tag) as $app) {
+            if (($app['name'] ?? null) === $name) {
                 return $app;
             }
         }
@@ -6864,10 +6817,10 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
         return null;
     }
 
-    private function findApplicationIfPresent(CoolifyApiClient $client, object $project, object $profile): ?array
+    private function findApplicationIfPresent(CoolifyApiClient $client, object $project, object $profile, bool $parent = false): ?array
     {
         try {
-            return $this->findApplication($client, $project, $profile);
+            return $this->findApplication($client, $project, $profile, $parent);
         } catch (\RuntimeException $exception) {
             if (\str_contains($exception->getMessage(), '(HTTP 404)')) {
                 return null;
@@ -7065,36 +7018,42 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
         return \preg_replace('/^https:\/\//i', 'http://', $domain) ?? $domain;
     }
 
-    /** @param array<string, mixed> $settings
-     *  @return array<string, mixed>
+    /**
+     * Application domain fields for a pull request preview with explicit preview_domains.
+     *
+     * @return array<string, mixed>
      */
-    private function previewDomainSettingsForSsl(object $project, object $profile, array $settings): array
+    private function previewDomainPayload(object $project, object $profile): array
     {
-        $pullRequestId = $this->pullRequestId($profile);
-        $resolveDomain = fn (string $domain): string => $this->domainSchemeForSsl(
-            $project,
-            \str_replace('${GITHUB_PR_NUMBER}', $pullRequestId, \trim($domain)),
-        );
+        $settings = $this->profileOptions($profile)['preview_domains'] ?? $this->config['preview_domains'] ?? null;
+        if (! \is_array($settings)) {
+            return [];
+        }
+        $resolve = fn (string $domains): string => \implode(',', \array_map(
+            fn (string $domain): string => $this->domainSchemeForSsl(
+                $project,
+                \str_replace('${GITHUB_PR_NUMBER}', $this->pullRequestId($profile), \trim($domain)),
+            ),
+            \preg_split('/\s*,\s*/', $domains, -1, PREG_SPLIT_NO_EMPTY) ?: [],
+        ));
+        $payload = \array_intersect_key($settings, ['force_domain_override' => true]);
         if (\is_string($settings['domains'] ?? null)) {
-            $settings['domains'] = \implode(',', \array_map(
-                $resolveDomain,
-                \preg_split('/\s*,\s*/', $settings['domains'], -1, PREG_SPLIT_NO_EMPTY) ?: [],
-            ));
+            $payload['domains'] = $resolve($settings['domains']);
         }
         if (\is_array($settings['docker_compose_domains'] ?? null)) {
-            foreach ($settings['docker_compose_domains'] as &$entry) {
-                if (! \is_array($entry) || ! \is_string($entry['domains'] ?? null)) {
-                    continue;
+            $payload['docker_compose_domains'] = [];
+            foreach ($settings['docker_compose_domains'] as $entry) {
+                // Coolify's application endpoints name this field "domain"; its preview endpoint used "domains".
+                $domains = \is_array($entry) ? ($entry['domains'] ?? $entry['domain'] ?? null) : null;
+                if (\is_array($entry) && \is_string($domains)) {
+                    unset($entry['domains']);
+                    $entry['domain'] = $resolve($domains);
                 }
-                $entry['domains'] = \implode(',', \array_map(
-                    $resolveDomain,
-                    \preg_split('/\s*,\s*/', $entry['domains'], -1, PREG_SPLIT_NO_EMPTY) ?: [],
-                ));
+                $payload['docker_compose_domains'][] = $entry;
             }
-            unset($entry);
         }
 
-        return $settings;
+        return $payload;
     }
 
     private function sslCertificateEnabled(object $project): bool
@@ -7188,7 +7147,9 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
         }
 
         $middlewareNames = [];
-        $prefix = 'shipper-'.$this->projectProfileHash($project, $profile).'-redirect-';
+        $pullRequestId = $this->pullRequestId($profile);
+        // Traefik middleware names are global, so previews must not reuse them.
+        $prefix = 'shipper-'.$this->projectProfileHash($project, $profile).($pullRequestId === '' ? '' : '-pr-'.$pullRequestId).'-redirect-';
         foreach ($redirects as $name => $redirect) {
             $middleware = $prefix.$this->slug((string) $name);
             $from = \preg_quote((string) $redirect->from(), '~');
@@ -7617,11 +7578,32 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
         return \is_string($value) ? $value : $default;
     }
 
+    /** An explicit pull_request_id, or the current pull request for a profile named "preview". */
     private function pullRequestIdValue(object $profile): mixed
     {
-        $options = $this->profileOptions($profile);
+        $configured = $this->configuredPullRequestId($profile);
+        if ($configured !== null || $this->profileName($profile) !== 'preview') {
+            return $configured;
+        }
+        $number = \getenv('GITHUB_PR_NUMBER');
 
-        return $options['pull_request_id'] ?? $this->config['pull_request_id'] ?? null;
+        return \is_string($number) && \trim($number) !== '' ? $number : null;
+    }
+
+    private function configuredPullRequestId(object $profile): mixed
+    {
+        return $this->profileOptions($profile)['pull_request_id'] ?? $this->config['pull_request_id'] ?? null;
+    }
+
+    /** Coolify clones the profile's branch, so a preview must not silently deploy another one. */
+    private function assertPreviewBranch(object $profile): void
+    {
+        $head = \getenv('GITHUB_HEAD_REF');
+        $branch = \method_exists($profile, 'branch') ? (string) $profile->branch() : 'main';
+        if ($this->pullRequestId($profile) !== '' && $this->sourceType($profile) === 'git'
+            && \is_string($head) && $head !== '' && $branch !== $head) {
+            throw new \RuntimeException("The preview would deploy branch '{$branch}' instead of the pull request branch '{$head}'. Set the profile branch to \"\${GITHUB_HEAD_REF}\".");
+        }
     }
 
     private function pullRequestId(object $profile): string
@@ -7635,33 +7617,9 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
     }
 
     /** @return array<string, mixed> */
-    private function deployResource(CoolifyApiClient $client, string $resourceUuid, string $pullRequestId, string $dockerTag = '', bool $force = false): array
+    private function deployResource(CoolifyApiClient $client, string $resourceUuid, bool $force = false): array
     {
-        $path = '/deploy?uuid='.\rawurlencode($resourceUuid);
-        if ($force) {
-            $path .= '&force=true';
-        }
-        if ($pullRequestId !== '') {
-            $path .= '&pr='.\rawurlencode($pullRequestId);
-        }
-        if ($dockerTag !== '') {
-            $path .= '&docker_tag=' .\rawurlencode($dockerTag);
-        }
-        $response = $client->request('POST', $path);
-        if ($pullRequestId !== '') {
-            foreach ($response['deployments'] ?? [] as $deployment) {
-                if (! \is_array($deployment)
-                    || (string) ($deployment['resource_uuid'] ?? '') !== $resourceUuid) {
-                    continue;
-                }
-                $message = (string) ($deployment['message'] ?? '');
-                if (\stripos($message, 'pull request') !== false && \stripos($message, 'not found') !== false) {
-                    throw new \RuntimeException("Coolify could not deploy pull request preview: {$message}");
-                }
-            }
-        }
-
-        return $response;
+        return $client->request('POST', '/deploy?uuid='.\rawurlencode($resourceUuid).($force ? '&force=true' : ''));
     }
 
     /** @param array<string, mixed> $response */

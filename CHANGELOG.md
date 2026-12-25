@@ -16,3 +16,4 @@
 - Preserve Coolify's GitHub repository path on redeploy and keep deploy-key selection on application creation.
 - Keep databases that are no longer declared. Set `reconcile_databases: true` to delete them on apply, as earlier versions always did.
 - List kept databases and the owned resources that apply deletes because they are no longer declared in the `plan` output.
+- Deploy each pull request as a separate application with its own databases, workers, scheduled tasks, volumes and Compose service, instead of changing the profile's application. A `preview` profile takes the number from `GITHUB_PR_NUMBER`.

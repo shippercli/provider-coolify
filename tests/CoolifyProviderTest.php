@@ -81,7 +81,7 @@ final class CoolifyProviderTest extends TestCase
     }
 
     #[DataProvider('applicationDeploymentOutcomes')]
-    public function testApplyAttachesSecretManagerAndChecksDeployment(string $status, ?string $error, bool $preview = false, string $resource = 'primary-app-uuid'): void
+    public function testApplyAttachesSecretManagerAndChecksDeployment(string $status, ?string $error, bool $preview = false): void
     {
         $project = new class {
             public function name(): string { return 'storefront'; }
@@ -97,7 +97,7 @@ final class CoolifyProviderTest extends TestCase
         $client = new CoolifyApiClient(
             'https://coolify.example.test',
             'api-token',
-            transport: static function (string $method, string $path, ?array $body) use (&$requests, $status, $resource): array {
+            transport: static function (string $method, string $path, ?array $body) use (&$requests, $status): array {
                 $requests[] = [$method, $path, $body];
                 if ($method === 'POST' && $path === '/applications/public') {
                     return ['uuid' => 'primary-app-uuid'];
@@ -105,9 +105,6 @@ final class CoolifyProviderTest extends TestCase
 
                 if ($method === 'POST' && $path === '/applications/primary-app-uuid/start') {
                     return ['deployment_uuid' => 'deployment-uuid'];
-                }
-                if ($method === 'POST' && $path === '/deploy?uuid=primary-app-uuid&pr=42') {
-                    return ['deployments' => [['deployment_uuid' => 'deployment-uuid', 'resource_uuid' => $resource]]];
                 }
                 if ($method === 'GET' && $path === '/deployments/deployment-uuid') {
                     return ['deployment_uuid' => 'deployment-uuid', 'status' => $status];
@@ -132,12 +129,6 @@ final class CoolifyProviderTest extends TestCase
         if ($error !== null) {
             self::assertStringContainsString($error, $provider->getLastError());
         }
-        if ($resource !== 'primary-app-uuid') {
-            self::assertNotContains(['GET', '/deployments/deployment-uuid', null], $requests);
-
-            return;
-        }
-
         self::assertContains(['GET', '/deployments/deployment-uuid', null], $requests);
         self::assertContains(
             ['PATCH', '/applications/primary-app-uuid/secret-manager', [
@@ -155,7 +146,6 @@ final class CoolifyProviderTest extends TestCase
             'failed' => ['failed', 'deployment deployment-uuid ended with status failed'],
             'cancelled' => ['cancelled-by-user', 'deployment deployment-uuid ended with status cancelled-by-user'],
             'preview finished' => ['finished', null, true],
-            'preview wrong resource' => ['finished', 'did not identify the submitted application deployment', true, 'other-app'],
             'unknown' => ['unknown', 'unrecognized status for deployment deployment-uuid'],
         ];
     }
@@ -386,7 +376,7 @@ final class CoolifyProviderTest extends TestCase
         ], $calls);
     }
 
-    public function testPreviewWorkersUsePullRequestScopedNamesAndOwnershipTags(): void
+    public function testPreviewResourcesUsePullRequestScopedNamesAndOwnershipTags(): void
     {
         $project = new class {
             public function name(): string { return 'storefront'; }
@@ -400,8 +390,8 @@ final class CoolifyProviderTest extends TestCase
             public function config(): array { return ['coolify' => ['pull_request_id' => 42]]; }
         };
         $provider = new CoolifyProvider;
-        $resourceName = new \ReflectionMethod($provider, 'workerResourceName');
-        $resourceTag = new \ReflectionMethod($provider, 'workerResourceTag');
+        $resourceName = new \ReflectionMethod($provider, 'scopedResourceName');
+        $resourceTag = new \ReflectionMethod($provider, 'scopedResourceTag');
 
         self::assertSame('storefront-production', $resourceName->invoke($provider, $project, $profile));
         self::assertSame('storefront-production-pr-42', $resourceName->invoke($provider, $project, $previewProfile));
@@ -469,30 +459,6 @@ final class CoolifyProviderTest extends TestCase
             ['https://shop.example.test', 'https://www.shop.example.test', 'http://legacy.example.test'],
             $desiredDomains->invoke($provider, $enabledProject, $profile),
         );
-    }
-
-    public function testDeployResourceFailsWhenCoolifyReportsMissingPullRequestPreview(): void
-    {
-        $client = new CoolifyApiClient(
-            'https://coolify.example.test',
-            'api-token',
-            transport: static fn (): array => [
-                'deployments' => [[
-                    'message' => 'Pull request 42 not found for this resource.',
-                    'resource_uuid' => 'app-123',
-                ]],
-            ],
-        );
-        $provider = new CoolifyProvider(['api_token' => 'api-token'], $client);
-        $deployResource = new \ReflectionMethod($provider, 'deployResource');
-
-        try {
-            $deployResource->invoke($provider, $client, 'app-123', '42');
-            self::fail('Expected a missing Coolify pull request preview to fail deployment.');
-        } catch (\RuntimeException $exception) {
-            self::assertNotInstanceOf(\PHPUnit\Framework\AssertionFailedError::class, $exception);
-            self::assertStringContainsString('Pull request 42 not found', $exception->getMessage());
-        }
     }
 
     public function testTopLevelApplicationSettingsAreForwardedToCoolifyCreatePayload(): void
@@ -1404,7 +1370,7 @@ final class CoolifyProviderTest extends TestCase
                     '/applications?tag='.rawurlencode($tag) => [],
                     '/applications?tag='.rawurlencode($previewTag) => [$worker],
                     '/applications' => [$worker],
-                    '/databases' => [],
+                    '/databases', '/services?tag='.rawurlencode($previewTag) => [],
                     default => throw new \RuntimeException("Unexpected Coolify request: {$method} {$path}"),
                 };
             },
@@ -1420,7 +1386,7 @@ final class CoolifyProviderTest extends TestCase
         self::assertTrue($provider->deleteSiteWithDatabases($project, $profile, -42));
     }
 
-    public function testDestroyRemovesOwnedPreviewWorkersButNotPreviewApplications(): void
+    public function testDestroyRemovesOwnedPreviewApplicationsAndWorkers(): void
     {
         $project = new class {
             public function name(): string { return 'storefront'; }
@@ -1448,7 +1414,7 @@ final class CoolifyProviderTest extends TestCase
                 }
 
                 return match ($path) {
-                    '/applications?tag='.rawurlencode($tag), '/services?tag='.rawurlencode($tag), '/databases' => [],
+                    '/applications?tag='.rawurlencode($tag), '/services', '/databases' => [],
                     '/applications' => [$previewApp, $worker, $otherWorker],
                     default => throw new \RuntimeException("Unexpected Coolify request: {$method} {$path}"),
                 };
@@ -1457,7 +1423,7 @@ final class CoolifyProviderTest extends TestCase
         $provider = new CoolifyProvider(['api_token' => 'api-token'], $client);
 
         self::assertTrue($provider->destroy($project, $profile));
-        self::assertSame(['/applications/worker-42'], $deleted);
+        self::assertSame(['/applications/preview-app-42', '/applications/worker-42'], $deleted);
     }
 
     public function testAdditionalDestinationsRejectInvalidAndUnsupportedConfigurations(): void
@@ -1481,12 +1447,6 @@ final class CoolifyProviderTest extends TestCase
         $profile->settings = ['additional_destination_uuids' => 'destination-2'];
         self::assertContains(
             'Coolify additional_destination_uuids must be a list of non-empty destination UUIDs.',
-            $provider->validate($project, $profile),
-        );
-
-        $profile->settings = ['additional_destination_uuids' => ['destination-2'], 'pull_request_id' => 42, 'docker_tag' => 'pr-42'];
-        self::assertContains(
-            'Coolify pull request previews are not deployed to additional destinations.',
             $provider->validate($project, $profile),
         );
 

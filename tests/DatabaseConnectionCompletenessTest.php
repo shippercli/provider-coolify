@@ -207,7 +207,7 @@ final class DatabaseConnectionCompletenessTest extends TestCase
         }
     }
 
-    public function testNonSqlPreviewValuesAreWrittenOnlyToPreviewScope(): void
+    public function testNonSqlPreviewValuesAreWrittenToTheSeparatePreviewApplication(): void
     {
         foreach (['redis', 'dragonfly', 'keydb', 'mongodb', 'clickhouse'] as $type) {
             $calls = [];
@@ -222,7 +222,7 @@ final class DatabaseConnectionCompletenessTest extends TestCase
             $writes = \array_values(\array_filter($calls, fn ($call) => $call[0] === 'POST'));
             self::assertCount(\count($values), $writes);
             foreach ($writes as $write) {
-                self::assertTrue($write[2]['is_preview']);
+                self::assertFalse($write[2]['is_preview']);
                 self::assertSame($values[$write[2]['key']], $write[2]['value']);
             }
         }
