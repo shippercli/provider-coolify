@@ -51,11 +51,11 @@ final class PreviewApplicationCleanupTest extends TestCase
         }
     }
 
-    public function testOnlyPreviewEndpointAndRecognizedWorkersAreDeleted(): void
+    public function testOnlyThePreviewApplicationsAndRecognizedWorkersAreDeleted(): void
     {
         [$result, $calls, $error] = $this->cleanup('valid');
         self::assertTrue($result, $error);
-        self::assertSame([['DELETE', '/applications/parent/previews/42'], ['DELETE', '/applications/worker']],
+        self::assertSame([['DELETE', '/applications/parent/previews/42'], ['DELETE', '/applications/worker'], ['DELETE', '/applications/preview-app']],
             array_values(array_filter($calls, static fn ($call): bool => $call[0] === 'DELETE')));
     }
 }
