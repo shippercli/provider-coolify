@@ -4929,13 +4929,15 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
             }
         }
         $scopedVariables = [];
-        foreach ($variables as $key => $value) {
-            $scopedVariables[] = [$key, $value, $isPreview];
-        }
+        // Coolify copies a newly created production variable into the preview scope
+        // unless that key exists there, so create the preview values first.
         if (! $isPreview) {
             foreach ($previewVariables as $key => $value) {
                 $scopedVariables[] = [$key, $value, true];
             }
+        }
+        foreach ($variables as $key => $value) {
+            $scopedVariables[] = [$key, $value, $isPreview];
         }
         $desiredKeys = [];
         foreach ($scopedVariables as [$key, $value, $previewScope]) {

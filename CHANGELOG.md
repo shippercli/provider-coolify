@@ -5,6 +5,7 @@
 - Add standalone Shipper provider plugin for Coolify.
 - Add Git, Docker Image, and standalone Dockerfile application deployment.
 - Add databases, Compose services, storage mounts, environment variables, scheduled tasks, worker applications, and daemon applications.
+- Create preview-scoped variables before production ones, so a first apply that sets the same key in both scopes (such as `NIXPACKS_PHP_VERSION`) no longer fails with Coolify's HTTP 409.
 - Add deployment status, logs, rollback, preview cleanup, and guarded Coolify server lifecycle operations.
 - Return positive site IDs with one bare hostname from preview inventory so Shipper's orphaned-site cleanup accepts Coolify previews instead of aborting. Negative pull request IDs are still accepted for deletion.
 - Expose Coolify MCP tool discovery/calls, resources, prompts, infrastructure health summaries, and paginated unhealthy-resource inventory.

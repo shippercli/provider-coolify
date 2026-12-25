@@ -1654,14 +1654,14 @@ final class CoolifyProviderTest extends TestCase
             ['POST', '/applications/app-123/envs', [
                 'key' => 'RAILPACK_PHP_EXTENSIONS',
                 'value' => 'gd,imagick,redis',
-                'is_preview' => false,
+                'is_preview' => true,
                 'is_shown_once' => false,
                 'comment' => 'Managed by ShipperCLI',
             ]],
             ['POST', '/applications/app-123/envs', [
                 'key' => 'RAILPACK_PHP_EXTENSIONS',
                 'value' => 'gd,imagick,redis',
-                'is_preview' => true,
+                'is_preview' => false,
                 'is_shown_once' => false,
                 'comment' => 'Managed by ShipperCLI',
             ]],
