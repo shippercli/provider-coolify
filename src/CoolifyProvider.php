@@ -5563,8 +5563,10 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
                 : $password;
             $this->mergeDatabaseEnvironment($applicationEnvironment, $type, $name, $details, $effectivePassword, $user, $effectiveCredentials);
         }
-        foreach ($this->undeclaredDatabases($inventory, $scopeTag, $wantedTags) as $database) {
-            $client->request('DELETE', '/databases/'.\rawurlencode($this->resourceUuid($database)));
+        if ($this->booleanConfig('reconcile_databases', false)) {
+            foreach ($this->undeclaredDatabases($inventory, $scopeTag, $wantedTags) as $database) {
+                $client->request('DELETE', '/databases/'.\rawurlencode($this->resourceUuid($database)));
+            }
         }
 
         return $applicationEnvironment;
@@ -5576,7 +5578,7 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
     }
 
     /**
-     * Owned databases in this scope that apply deletes because they are no longer declared.
+     * Owned databases in this scope that are no longer declared.
      *
      * @param array<int, array<string, mixed>> $inventory
      * @param array<string, true> $wantedTags
@@ -6505,7 +6507,7 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
     }
 
     /**
-     * Deletions that apply performs for owned resources removed from the configuration.
+     * What apply does with owned resources removed from the configuration.
      *
      * @param array<int, array<string, mixed>> $databases
      * @param array<int, array<string, mixed>> $services
@@ -6532,7 +6534,9 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
 
         $deletions = [];
         foreach ($this->undeclaredDatabases($databases, $scopeTag, $wantedTags) as $database) {
-            $deletions[] = 'Delete the owned Coolify database and its data, no longer declared: '.$database['name'];
+            $deletions[] = $this->booleanConfig('reconcile_databases', false)
+                ? 'Delete database and its data, no longer declared: '.$database['name']
+                : 'Keep database, no longer declared: '.$database['name'].' (set reconcile_databases: true to delete it)';
         }
         foreach ($this->undeclaredWorkers($client, $project, $profile, $desiredWorkerNames) as $worker) {
             $deletions[] = 'Delete the owned worker application, no longer declared: '.$worker['name'];

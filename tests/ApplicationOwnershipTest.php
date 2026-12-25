@@ -58,9 +58,12 @@ final class ApplicationOwnershipTest extends TestCase
                 ['uuid' => 'other', 'name' => 'other', 'tags' => ['shippercli-managed', 'other-db-0123456789']],
             ] : [];
         });
-        $provider = new CoolifyProvider([], $client);
-        (new \ReflectionMethod($provider, 'applyDatabases'))->invoke($provider, $client, $this->named('api'), $this->named('production'), 'project', 'environment', 'production', 'server');
-        self::assertSame([['GET', '/databases'], ['DELETE', '/databases/removed']], $calls);
+        foreach ([[[], []], [['reconcile_databases' => true], [['DELETE', '/databases/removed']]]] as [$config, $deletions]) {
+            $calls = [];
+            $provider = new CoolifyProvider($config, $client);
+            (new \ReflectionMethod($provider, 'applyDatabases'))->invoke($provider, $client, $this->named('api'), $this->named('production'), 'project', 'environment', 'production', 'server');
+            self::assertSame([['GET', '/databases'], ...$deletions], $calls);
+        }
     }
 
     public function testScopeEncodingPreservesBoundariesAndNullProfiles(): void

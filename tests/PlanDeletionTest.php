@@ -8,7 +8,18 @@ use ShipperCli\ProviderCoolify\CoolifyProvider;
 
 final class PlanDeletionTest extends TestCase
 {
-    public function testPlanDisclosesEveryOwnedResourceThatApplyDeletes(): void
+    /** @return iterable<string, array{array<string, bool>, string}> */
+    public static function databaseReconciliation(): iterable
+    {
+        $kept = 'Keep database, no longer declared: reports (set reconcile_databases: true to delete it)';
+        yield 'default' => [[], $kept];
+        yield 'disabled' => [['reconcile_databases' => false], $kept];
+        yield 'enabled' => [['reconcile_databases' => true], 'Delete database and its data, no longer declared: reports'];
+    }
+
+    /** @param array<string, bool> $config */
+    #[\PHPUnit\Framework\Attributes\DataProvider('databaseReconciliation')]
+    public function testPlanDisclosesWhatApplyDoesWithUndeclaredResources(array $config, string $databaseAction): void
     {
         $scope = 'shippercli-'.\substr(\hash('sha256', \json_encode(['storefront', 'production'], JSON_THROW_ON_ERROR)), 0, 16);
         $databaseTag = static fn (string $name): string => $scope.'-db-'.\substr(\hash('sha256', $name), 0, 10);
@@ -57,17 +68,17 @@ final class PlanDeletionTest extends TestCase
         $profile = new class {
             public function name(): string { return 'production'; }
         };
-        $provider = new CoolifyProvider([], $client);
+        $provider = new CoolifyProvider($config, $client);
 
         $plan = $provider->plan($project, $profile);
 
         self::assertFalse($plan['blocked'], \implode("\n", $plan['actions']));
         self::assertSame([
-            'Delete the owned Coolify database and its data, no longer declared: reports',
+            $databaseAction,
             'Delete the owned worker application, no longer declared: '.$worker('queue-default', 2),
             'Delete the owned worker application, no longer declared: '.$worker('daemon-horizon', 1),
             'Delete the owned Coolify service and its data, no longer declared: storefront-production-stack',
-        ], \array_values(\array_filter($plan['actions'], static fn (string $action): bool => \str_starts_with($action, 'Delete '))));
+        ], \array_values(\array_filter($plan['actions'], static fn (string $action): bool => \str_contains($action, 'no longer declared'))));
         self::assertSame([], $deleted);
 
         (new \ReflectionMethod($provider, 'applyCustomService'))->invoke($provider, $client, $project, $profile, 'project', '', 'production', 'server');
