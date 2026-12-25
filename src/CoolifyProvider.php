@@ -84,6 +84,11 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
         if (\array_key_exists('mcp_enabled', $this->config) && ! \is_bool($this->config['mcp_enabled'])) {
             $errors[] = 'Coolify mcp_enabled must be a boolean.';
         }
+        foreach (['reconcile_databases', 'reconcile_services'] as $option) {
+            if (\array_key_exists($option, $this->config) && ! \is_bool($this->config[$option])) {
+                $errors[] = "Coolify {$option} must be true or false";
+            }
+        }
         $forceDeploy = $this->profileOptions($profile)['force_deploy'] ?? $this->config['force_deploy'] ?? false;
         if (! \is_bool($forceDeploy)) {
             $errors[] = 'Coolify force_deploy must be a boolean.';
@@ -954,7 +959,7 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
         try {
             $client = $this->getClient();
             $tag = $this->resourceTag($project, $profile);
-            $ownedDatabases = $this->ownedDatabasesForProfile($client, $tag);
+            $ownedDatabases = $this->databasesToDestroy($this->ownedDatabasesForProfile($client, $tag), $project, $profile, $tag);
             $apps = $this->applicationInventoryWithTags($client, $this->list($client->requestInventory('/applications')), $tag);
             $services = \array_filter(
                 $this->serviceInventoryWithTags($client, '/services', $tag),
@@ -964,6 +969,7 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
                 ) !== [],
             );
             $serviceUuids = [];
+            $keptServiceUuids = [];
             foreach ($services as $service) {
                 $uuid = $service['uuid'] ?? null;
                 if (! \is_string($uuid) || $uuid === '' || $uuid !== \trim($uuid)
@@ -972,6 +978,9 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
                     throw new \RuntimeException('Coolify service cleanup inventory has missing or duplicate identities.');
                 }
                 $serviceUuids[$uuid] = $uuid;
+                if ($this->hasTag($service, $tag) && ! $this->declaresCustomService($profile) && ! $this->booleanConfig('reconcile_services', false)) {
+                    $keptServiceUuids[$uuid] = $uuid;
+                }
             }
             $applicationUuids = [];
             foreach ($apps as $app) {
@@ -1016,7 +1025,7 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
                 }
             }
 
-            foreach ($serviceUuids as $uuid) {
+            foreach (\array_diff_key($serviceUuids, $keptServiceUuids) as $uuid) {
                 $client->request('DELETE', '/services/'.\rawurlencode($uuid));
             }
 
@@ -5253,7 +5262,11 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
         $hasCustomCompose = \is_string($compose) && \trim($compose) !== '';
         if (! $this->declaresCustomService($profile)) {
             $tag = $this->scopedResourceTag($project, $profile);
-            foreach ($this->ownedServices($client, $tag) as $service) {
+            $undeclared = $this->ownedServices($client, $tag);
+            if (! $this->booleanConfig('reconcile_services', false)) {
+                return null;
+            }
+            foreach ($undeclared as $service) {
                 $uuid = $this->resourceUuid($service);
                 if ($uuid !== '') {
                     $client->request('DELETE', '/services/'.\rawurlencode($uuid));
@@ -5659,6 +5672,32 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
             $owners[$ownershipTags[0]] = true;
         }
         return $inventory;
+    }
+
+    /**
+     * Destroying a profile keeps databases that are no longer declared unless opted in.
+     * Its pull request previews are disposable and always lose all of theirs.
+     *
+     * @param list<array<string, mixed>> $databases
+     * @return list<array<string, mixed>>
+     */
+    private function databasesToDestroy(array $databases, object $project, object $profile, string $tag): array
+    {
+        if ($this->booleanConfig('reconcile_databases', false)) {
+            return $databases;
+        }
+        $declared = [];
+        foreach ($this->databaseDeclarations($project, $profile) as $declaration) {
+            $name = $this->databaseResourceName($declaration['name'], $project, $profile);
+            $declared[$name] = $this->databaseTag($tag, $name);
+        }
+
+        return \array_values(\array_filter(
+            $databases,
+            fn (array $database): bool => ! $this->hasDatabaseScopeTag($database, $tag, false)
+                || isset($declared[$database['name'] ?? ''])
+                || \array_intersect($this->tagNames($database['tags'] ?? []), $declared) !== [],
+        ));
     }
 
     private function databaseResourceName(string $name, object $project, object $profile): string
@@ -6531,7 +6570,10 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
         }
         if (! $this->declaresCustomService($profile)) {
             foreach ($services as $service) {
-                $deletions[] = 'Delete the owned Coolify service and its data, no longer declared: '.($service['name'] ?? $this->resourceUuid($service));
+                $name = $service['name'] ?? $this->resourceUuid($service);
+                $deletions[] = $this->booleanConfig('reconcile_services', false)
+                    ? 'Delete the owned Coolify service and its data, no longer declared: '.$name
+                    : 'Keep the owned Coolify service running, no longer declared: '.$name.' (set reconcile_services: true to delete it)';
             }
         }
 
