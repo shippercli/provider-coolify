@@ -749,20 +749,29 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
         } catch (\Throwable) {
             $blocked = 'Unable to verify Coolify application ownership. Review API access and exact project/profile tags before deployment.';
         }
+        $databases = [];
+        $services = [];
+        $deletions = [];
+        $scope = $this->workerResourceTag($project, $profile);
         if ($blocked === null) {
             try {
-                $scope = $this->resourceTag($project, $profile);
-                if (($pr = $this->pullRequestId($profile)) !== '') $scope .= '-pr-'.$pr;
-                $this->databaseInventoryWithTags($this->getClient(), $scope);
+                $databases = $this->databaseInventoryWithTags($this->getClient(), $scope);
             } catch (\Throwable) {
                 $blocked = 'Unable to verify Coolify database inventory and ownership. Review API access and resource tags before deployment.';
             }
         }
         if ($blocked === null && $this->pullRequestId($profile) === '') {
             try {
-                $this->ownedServices($this->getClient(), $this->resourceTag($project, $profile));
+                $services = $this->ownedServices($this->getClient(), $this->resourceTag($project, $profile));
             } catch (\Throwable) {
                 $blocked = 'Unable to verify Coolify service inventory and ownership. Review API access and scope tags before deployment.';
+            }
+        }
+        if ($blocked === null) {
+            try {
+                $deletions = $this->plannedDeletions($this->getClient(), $project, $profile, $databases, $scope, $services);
+            } catch (\Throwable) {
+                $blocked = 'Unable to determine which owned Coolify resources this deployment deletes. Review API access and resource tags before deployment.';
             }
         }
         $actions = [
@@ -841,7 +850,7 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
         foreach ($this->desiredDomains($project, $profile) as $domain) {
             $actions[] = 'Route domain through Coolify proxy: '.$domain;
         }
-        $actions[] = 'Queue Coolify deployments';
+        $actions = [...$actions, ...$deletions, 'Queue Coolify deployments'];
         $pullRequestId = $this->pullRequestId($profile);
         if ($pullRequestId !== '') {
             $actions[] = 'Deploy Coolify pull request preview #'.$pullRequestId;
@@ -5293,7 +5302,7 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
             ? $serviceSettings['type']
             : '';
         $hasCustomCompose = \is_string($compose) && \trim($compose) !== '';
-        if (! $hasCustomCompose && $catalogType === '') {
+        if (! $this->declaresCustomService($profile)) {
             $tag = $this->resourceTag($project, $profile);
             foreach ($this->ownedServices($client, $tag) as $service) {
                 $uuid = $this->resourceUuid($service);
@@ -5467,7 +5476,7 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
                 $credentialFields[$passwordField] = $configuredPassword;
             }
             $effectiveCredentials = \array_merge($credentialFields, $providerOptions);
-            $tag = $scopeTag.'-db-'.\substr(\hash('sha256', $name), 0, 10);
+            $tag = $this->databaseTag($scopeTag, $name);
             $wantedTags[$tag] = true;
             $existing = null;
             foreach ($inventory as $candidate) {
@@ -5596,21 +5605,44 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
                 : $password;
             $this->mergeDatabaseEnvironment($applicationEnvironment, $type, $name, $details, $effectivePassword, $user, $effectiveCredentials);
         }
-        foreach ($inventory as $database) {
-            if ($this->hasDatabaseScopeTag($database, $scopeTag, false) && $this->hasTag($database, self::MARKER)) {
-                foreach ($this->tagNames($database['tags'] ?? []) as $tag) {
-                    if (\str_starts_with($tag, $scopeTag.'-db-') && ! isset($wantedTags[$tag])) {
-                        $uuid = $this->resourceUuid($database);
-                        if ($uuid !== '') {
-                            $client->request('DELETE', '/databases/'.\rawurlencode($uuid));
-                        }
-                        break;
-                    }
-                }
+        if ($this->booleanConfig('reconcile_databases', false)) {
+            foreach ($this->undeclaredDatabases($inventory, $scopeTag, $wantedTags) as $database) {
+                $client->request('DELETE', '/databases/'.\rawurlencode($this->resourceUuid($database)));
             }
         }
 
         return $applicationEnvironment;
+    }
+
+    private function databaseTag(string $scopeTag, string $resourceName): string
+    {
+        return $scopeTag.'-db-'.\substr(\hash('sha256', $resourceName), 0, 10);
+    }
+
+    /**
+     * Owned databases in this scope that are no longer declared.
+     *
+     * @param array<int, array<string, mixed>> $inventory
+     * @param array<string, true> $wantedTags
+     * @return list<array<string, mixed>>
+     */
+    private function undeclaredDatabases(array $inventory, string $scopeTag, array $wantedTags): array
+    {
+        $undeclared = [];
+        foreach ($inventory as $database) {
+            if ($this->resourceUuid($database) === '' || ! $this->hasTag($database, self::MARKER)
+                || ! $this->hasDatabaseScopeTag($database, $scopeTag, false)) {
+                continue;
+            }
+            foreach ($this->tagNames($database['tags'] ?? []) as $tag) {
+                if (\str_starts_with($tag, $scopeTag.'-db-') && ! isset($wantedTags[$tag])) {
+                    $undeclared[] = $database;
+                    break;
+                }
+            }
+        }
+
+        return $undeclared;
     }
 
     /** @return array<int, array<string, mixed>> */
@@ -6478,33 +6510,103 @@ final class CoolifyProvider implements DeploymentProviderInterface, DeploymentLo
             $workerOptions = $user !== '' ? ['custom_docker_run_options' => '--user '.\escapeshellarg($user)] : [];
             $this->ensureWorkerReplicas($client, $project, $profile, $projectUuid, $environmentUuid, $environmentName, $serverUuid, 'daemon-'.$name, $command, $count, $desiredWorkerNames, $databaseEnvironment, true, $workerOptions);
         }
-        $workerPrefix = $this->workerResourceName($project, $profile);
-        $workerTag = $this->workerResourceTag($project, $profile);
-        foreach ($this->ownedApplications($client, $project, $profile, $workerTag) as $app) {
-            $name = $app['name'] ?? '';
-            if (! \is_string($name)
-                || (! \str_starts_with($name, $workerPrefix.'-queue-') && ! \str_starts_with($name, $workerPrefix.'-daemon-'))
-                || isset($desiredWorkerNames[$name])) {
-                continue;
-            }
-            $uuid = $this->resourceUuid($app);
-            if ($uuid !== '' && $this->hasTag($app, self::MARKER)) {
-                $client->request(
-                    'DELETE',
-                    '/applications/'.\rawurlencode($uuid).'?delete_configurations=true&delete_volumes=false&docker_cleanup=true&delete_connected_networks=true',
-                );
-            }
+        foreach ($this->undeclaredWorkers($client, $project, $profile, $desiredWorkerNames) as $worker) {
+            $client->request(
+                'DELETE',
+                '/applications/'.\rawurlencode($this->resourceUuid($worker)).'?delete_configurations=true&delete_volumes=false&docker_cleanup=true&delete_connected_networks=true',
+            );
         }
 
         return $desiredWorkerNames;
+    }
+
+    private function workerReplicaName(object $project, object $profile, string $name, int $replica): string
+    {
+        $workerSlug = $this->slug($name).'-'.\substr(\hash('sha256', $name), 0, 8);
+
+        return $this->workerResourceName($project, $profile).'-'.$workerSlug.'-'.$replica;
+    }
+
+    /**
+     * Owned queue and daemon applications that apply deletes because they are no longer declared.
+     *
+     * @param array<string, bool> $desiredWorkerNames
+     * @return list<array<string, mixed>>
+     */
+    private function undeclaredWorkers(CoolifyApiClient $client, object $project, object $profile, array $desiredWorkerNames): array
+    {
+        $workerPrefix = $this->workerResourceName($project, $profile);
+        $undeclared = [];
+        foreach ($this->ownedApplications($client, $project, $profile, $this->workerResourceTag($project, $profile)) as $app) {
+            $name = $app['name'] ?? '';
+            if (\is_string($name) && ! isset($desiredWorkerNames[$name]) && $this->resourceUuid($app) !== ''
+                && (\str_starts_with($name, $workerPrefix.'-queue-') || \str_starts_with($name, $workerPrefix.'-daemon-'))) {
+                $undeclared[] = $app;
+            }
+        }
+
+        return $undeclared;
+    }
+
+    /**
+     * What apply does with owned resources removed from the configuration.
+     *
+     * @param array<int, array<string, mixed>> $databases
+     * @param array<int, array<string, mixed>> $services
+     * @return list<string>
+     */
+    private function plannedDeletions(CoolifyApiClient $client, object $project, object $profile, array $databases, string $scopeTag, array $services): array
+    {
+        $wantedTags = [];
+        foreach ($this->databaseDeclarations($project, $profile) as $database) {
+            $wantedTags[$this->databaseTag($scopeTag, $this->databaseResourceName($database['name'], $project, $profile))] = true;
+        }
+        $desiredWorkerNames = [];
+        foreach (['queue-' => 'queues', 'daemon-' => 'daemons'] as $prefix => $method) {
+            foreach (\method_exists($project, $method) ? $project->{$method}() : [] as $name => $worker) {
+                if (\method_exists($worker, 'enabled') && ! $worker->enabled()) {
+                    continue;
+                }
+                $count = \method_exists($worker, 'processes') ? $worker->processes() : 1;
+                for ($replica = 1; $replica <= $count; $replica++) {
+                    $desiredWorkerNames[$this->workerReplicaName($project, $profile, $prefix.$name, $replica)] = true;
+                }
+            }
+        }
+
+        $deletions = [];
+        foreach ($this->undeclaredDatabases($databases, $scopeTag, $wantedTags) as $database) {
+            $deletions[] = $this->booleanConfig('reconcile_databases', false)
+                ? 'Delete database and its data, no longer declared: '.$database['name']
+                : 'Keep database, no longer declared: '.$database['name'].' (set reconcile_databases: true to delete it)';
+        }
+        foreach ($this->undeclaredWorkers($client, $project, $profile, $desiredWorkerNames) as $worker) {
+            $deletions[] = 'Delete the owned worker application, no longer declared: '.$worker['name'];
+        }
+        if (! $this->declaresCustomService($profile)) {
+            foreach ($services as $service) {
+                $deletions[] = 'Delete the owned Coolify service and its data, no longer declared: '.($service['name'] ?? $this->resourceUuid($service));
+            }
+        }
+
+        return $deletions;
+    }
+
+    private function declaresCustomService(object $profile): bool
+    {
+        $options = $this->profileOptions($profile);
+        $compose = $options['docker_compose'] ?? $this->config['docker_compose'] ?? null;
+        $service = $options['service'] ?? $this->config['service'] ?? [];
+
+        return (\is_string($compose) && \trim($compose) !== '')
+            || (\is_array($service) && \is_string($service['type'] ?? null) && $service['type'] !== '');
     }
 
     /** @param array<string, bool> $desiredWorkerNames */
     private function ensureWorkerReplicas(CoolifyApiClient $client, object $project, object $profile, string $projectUuid, string $environmentUuid, string $environmentName, string $serverUuid, string $name, string $command, int $count, array &$desiredWorkerNames, array $databaseEnvironment = [], bool $restartOnDeploy = true, array $workerOptions = []): void
     {
         for ($replica = 1; $replica <= $count; $replica++) {
-            $workerSlug = $this->slug($name).'-'.\substr(\hash('sha256', $name), 0, 8);
-            $workerName = $this->workerResourceName($project, $profile).'-'.$workerSlug.'-'.$replica;
+            $workerName = $this->workerReplicaName($project, $profile, $name, $replica);
             $desiredWorkerNames[$workerName] = $restartOnDeploy;
             $worker = $this->ensureApplication($client, $project, $profile, $projectUuid, $environmentUuid, $environmentName, $serverUuid, $workerName, $command, $this->workerResourceTag($project, $profile));
             $workerUuid = $this->resourceUuid($worker);
